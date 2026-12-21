@@ -52,6 +52,7 @@ using CreateDmaEngineFn = DmaEngine*();
  */
 enum class DmaEngineKind {
     Gdr,
+    Batch, /* opt in by name, keep Naive as the Ascend default */
     Naive,
     PinBounce,
     FftsBounce,
@@ -69,6 +70,7 @@ inline const char* DmaEngineKindName(DmaEngineKind kind)
 {
     switch (kind) {
         case DmaEngineKind::Gdr: return "gdr";
+        case DmaEngineKind::Batch: return "batch";
         case DmaEngineKind::Naive: return "naive";
         case DmaEngineKind::PinBounce: return "pin-bounce";
         case DmaEngineKind::FftsBounce: return "ffts-bounce";

@@ -113,6 +113,7 @@ struct Options {
     HostMem hostMem{HostMem::Mmap};
     bool huge{false};
     bool interleave{false};
+    bool verify{false};
     std::size_t warmup{3};
     std::size_t rounds{10};
     Direction direction{Direction::H2D};
@@ -229,7 +230,9 @@ Expected<int32_t> ParseDevice(std::string_view text)
 Expected<std::size_t> ParseCount(std::string_view text, std::string_view option)
 {
     const auto parsed = ParseUnsigned(text);
-    if (!parsed.HasValue()) { return Status::InvalidParam("{}: {}", option, parsed.Error()); }
+    if (!parsed.HasValue()) {
+        return Status::InvalidParam("{}: {}", option, parsed.Error().ToString());
+    }
     if (parsed.Value() == 0) { return Status::InvalidParam("{} must be at least 1", option); }
     return parsed;
 }
@@ -243,7 +246,8 @@ void PrintHelp(std::string_view program)
     fmt::println("Usage: {} [options]", program);
     fmt::println("");
     fmt::println("Options:");
-    fmt::println("  --engine <name>    dma engine name; default is this build's default engine");
+    fmt::println("  --engine <name>    naive (default) or batch (A5 with CANN batch support)");
+    fmt::println("  --verify           check one full transfer before timing");
     fmt::println("  --host-mem <type>  host memory type: mmap | aclrt (default: mmap)");
     fmt::println(
         "  --huge             mmap host memory on 2 MiB hugetlb pages (mmap only; fails hard");
@@ -299,11 +303,15 @@ Expected<Options> ParseOptions(int argc, char const* const argv[])
             options.huge = true;
         } else if (arg == "--interleave") {
             options.interleave = true;
+        } else if (arg == "--verify") {
+            options.verify = true;
         } else if (arg == "--warmup") {
             const auto value = takeValue();
             if (!value.HasValue()) { return value.Error(); }
             const auto parsed = ParseUnsigned(value.Value());
-            if (!parsed.HasValue()) { return Status::InvalidParam("--warmup: {}", parsed.Error()); }
+            if (!parsed.HasValue()) {
+                return Status::InvalidParam("--warmup: {}", parsed.Error().ToString());
+            }
             options.warmup = parsed.Value();
         } else if (arg == "--rounds") {
             const auto value = takeValue();
@@ -327,7 +335,7 @@ Expected<Options> ParseOptions(int argc, char const* const argv[])
             if (!value.HasValue()) { return value.Error(); }
             const auto parsed = ParseIoSizes(value.Value());
             if (!parsed.HasValue()) {
-                return Status::InvalidParam("--io-size: {}", parsed.Error());
+                return Status::InvalidParam("--io-size: {}", parsed.Error().ToString());
             }
             options.ioSizes = std::move(parsed.Value());
         } else if (arg == "--io-count") {
@@ -791,6 +799,39 @@ Expected<RoundResult> RunRound(DmaEngine& engine, const Workload& workload, Dire
     return RoundResult{workload.bytesPerRound, std::chrono::duration<double>(end - begin).count()};
 }
 
+/** Check the contiguous workload with non-repeating segment contents.
+ * The reference copy and comparison are outside the timed rounds. */
+Status Verify(DmaEngine& engine, const Workload& workload, Direction direction,
+              const HostBuffer& host, const DeviceBuffer& device)
+{
+    const auto bytes = workload.bytesPerRound;
+    std::vector<uint8_t> expected(bytes);
+    uint32_t state = 1;
+    for (auto& value : expected) {
+        state = state * 1664525U + 1013904223U;
+        value = static_cast<uint8_t>(state >> 24);
+    }
+    if (direction == Direction::H2D) {
+        std::memcpy(host.Base(), expected.data(), bytes);
+    } else {
+        const auto code =
+            aclrtMemcpy(device.Base(), bytes, expected.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+        if (code != ACL_SUCCESS) { return Status::OsApiError("verify seed: acl error {}", code); }
+    }
+    const auto round = RunRound(engine, workload, direction);
+    if (!round.HasValue()) { return round.Error(); }
+    if (direction == Direction::H2D) {
+        std::memset(host.Base(), 0, bytes);
+        const auto code =
+            aclrtMemcpy(host.Base(), bytes, device.Base(), bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+        if (code != ACL_SUCCESS) { return Status::OsApiError("verify read: acl error {}", code); }
+    }
+    if (std::memcmp(host.Base(), expected.data(), bytes) != 0) {
+        return Status::InvalidParam("DMA verification failed ({} bytes)", bytes);
+    }
+    return Status::Ok();
+}
+
 /** @brief GB/s -- 10^9 bytes per second -- of one round. */
 double Bandwidth(const RoundResult& round)
 {
@@ -849,7 +890,7 @@ void PrintSummary(const std::vector<RoundResult>& results)
 /** @brief Reports a fatal status on stderr; the bench has no recovery path. */
 int Fail(const Status& status)
 {
-    fmt::println(stderr, "bench_ascend_dma: {}", status);
+    fmt::println(stderr, "bench_ascend_dma: {}", status.ToString());
     return EXIT_FAILURE;
 }
 
@@ -858,7 +899,7 @@ int Run(int argc, char const* const argv[])
 {
     const auto parsed = ParseOptions(argc, argv);
     if (!parsed.HasValue()) {
-        fmt::println(stderr, "bench_ascend_dma: {}", parsed.Error());
+        fmt::println(stderr, "bench_ascend_dma: {}", parsed.Error().ToString());
         fmt::println(stderr, "run with --help for usage");
         return EXIT_FAILURE;
     }
@@ -909,6 +950,12 @@ int Run(int argc, char const* const argv[])
     param.hostLength = host.MappedBytes();
     param.nStream = options.streams;
     if (const Status st = engine->Setup(param); st.Failure()) { return Fail(st); }
+
+    if (options.verify) {
+        const auto st = Verify(*engine, workload, options.direction, host, device);
+        if (st.Failure()) { return Fail(st); }
+        fmt::println("verification passed");
+    }
 
     for (std::size_t w = 1; w <= options.warmup; ++w) {
         const auto round = RunRound(*engine, workload, options.direction);

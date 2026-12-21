@@ -156,11 +156,10 @@ private:
      *         registered entry back on the spot. */
     Status RegisterJob(std::size_t jobId, const std::vector<JobCompletion>& completions,
                        Direction lane);
-    /** @brief Puts one group's copy calls on the given stream and reports
-     *         the code of the calls that took effect: one aclrtMemcpyAsync
-     *         per segment, destMax carrying the segment's own length. */
-    aclError EnqueueCopies(const DmaJob& job, aclrtMemcpyKind kind, aclrtStream stream,
-                           std::size_t start, std::size_t count);
+    /** @brief One stream group, using per-segment copies or one native batch.
+     *         All event, ordering and failure handling stays in Submit. */
+    virtual aclError EnqueueCopies(const DmaJob& job, aclrtMemcpyKind kind, aclrtStream stream,
+                                   std::size_t start, std::size_t count);
     /**
      * @brief Rolls one submission back after an ACL call failed mid-batch.
      *
@@ -571,6 +570,60 @@ void NaiveDmaEngine::ReleaseEvent(aclrtEvent event)
 }
 
 UC_TRANSFER_REGISTER_DMA_ENGINE(NaiveDmaEngine, DmaEngineKind::Naive);
+
+#ifdef UCM_ASCEND_BATCH_API
+/** Opt-in A5 path. A group must have independent destinations since CANN
+ * may execute the copies within one batch in any order. */
+class BatchDmaEngine final : public NaiveDmaEngine {
+public:
+    Status Setup(const InitParam& param) override
+    {
+        deviceId_ = static_cast<uint32_t>(param.deviceId);
+        return NaiveDmaEngine::Setup(param);
+    }
+
+private:
+    aclError EnqueueCopies(const DmaJob& job, aclrtMemcpyKind kind, aclrtStream stream,
+                           std::size_t start, std::size_t count) override
+    {
+        // ACL takes mutable descriptor arrays. Reuse scratch capacity across
+        // serialized submits and leave the caller's const job untouched.
+        try {
+            src_.resize(count);
+            dst_.resize(count);
+            sizes_.resize(count);
+            limits_.resize(count);
+        } catch (const std::bad_alloc&) {
+            return ACL_ERROR_BAD_ALLOC;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            src_[i] = const_cast<void*>(job.sources[start + i]);
+            dst_[i] = job.destinations[start + i];
+            sizes_[i] = limits_[i] = job.sizes[start + i];
+        }
+        aclrtMemcpyBatchAttr attr{};
+        const aclrtMemLocation device{deviceId_, ACL_MEM_LOCATION_TYPE_DEVICE};
+        const aclrtMemLocation host{0, ACL_MEM_LOCATION_TYPE_HOST};
+        attr.srcLoc = kind == ACL_MEMCPY_HOST_TO_DEVICE ? host : device;
+        attr.dstLoc = kind == ACL_MEMCPY_HOST_TO_DEVICE ? device : host;
+        std::size_t first = 0;
+#if UCM_ASCEND_BATCH_API == 2
+        return aclrtMemcpyBatchAsyncV2(dst_.data(), limits_.data(), src_.data(), sizes_.data(),
+                                       count, &attr, &first, 1, stream);
+#else
+        std::size_t failed = 0;
+        return aclrtMemcpyBatchAsync(dst_.data(), limits_.data(), src_.data(), sizes_.data(), count,
+                                     &attr, &first, 1, &failed, stream);
+#endif
+    }
+
+    uint32_t deviceId_{0};
+    std::vector<void*> src_, dst_;
+    std::vector<std::size_t> sizes_, limits_;
+};
+
+UC_TRANSFER_REGISTER_DMA_ENGINE(BatchDmaEngine, DmaEngineKind::Batch);
+#endif
 
 }  // namespace
 }  // namespace UC::Transfer
