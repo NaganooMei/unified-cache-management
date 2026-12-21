@@ -1,8 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Build the A5 benchmark and compare verified, equal-byte H2D transfers.
+"""Compare naive and batch H2D with 512 block tasks and 3 IOs per task.
 
 After loading CANN, run: python3 ucm/v2/test/bench/dma/compare_a5.py --device 0
-Use --bench PATH to reuse an existing binary, or --quick for a short smoke test.
+Each size uses the same 1536 segments for both engines, with contiguous buffers.
+Use --bench PATH to reuse an existing binary.
 """
 
 import argparse
@@ -15,7 +16,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[5]
-ROUND_BYTES = 64 << 20
+BLOCK_TASKS = 65536 // 128
+IOS_PER_BLOCK = 3
+FULL_ROUND_BYTES = 64 << 20
 
 
 def build(out):
@@ -42,9 +45,10 @@ def build(out):
     return folder / "ucm/v2/test/bench/dma/bench_ascend_dma"
 
 
-def measure(bench, device, engine, size, tasks, streams, rep, out, quick):
-    count = ROUND_BYTES // (size * tasks)
-    rounds = 3 if quick else 50
+def measure(
+    bench, device, engine, size, tasks, streams, count, rep, out, warmup, rounds
+):
+    round_bytes = size * tasks * count
     log = out / f"{size}_{tasks}_{streams}_{rep}_{engine}.log"
     cmd = [
         str(bench),
@@ -66,7 +70,7 @@ def measure(bench, device, engine, size, tasks, streams, rep, out, quick):
         "--io-count",
         str(count),
         "--warmup",
-        "1" if quick else "10",
+        str(warmup),
         "--rounds",
         str(rounds),
     ]
@@ -81,7 +85,7 @@ def measure(bench, device, engine, size, tasks, streams, rep, out, quick):
         or "verification passed" not in text
         or not avg
         or len(times) != rounds
-        or any(int(n) != ROUND_BYTES for n, _ in times)
+        or any(int(n) != round_bytes for n, _ in times)
     ):
         print(f"FAILED {log}", flush=True)
         return None
@@ -92,14 +96,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--bench", type=Path)
-    parser.add_argument("--quick", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--quick", action="store_true", help="4 KiB block-workload smoke test"
+    )
+    mode.add_argument("--full", action="store_true", help="original fixed 64 MiB sweep")
     args = parser.parse_args()
     out = Path(tempfile.mkdtemp(prefix="a5-dma-", dir=Path.cwd())).resolve()
     print(f"Results: {out}", flush=True)
     bench = args.bench.resolve() if args.bench else build(out)
-    sizes = [4096] if args.quick else [1 << i for i in range(9, 23)]
-    configs = [(1, 1), (16, 16)] if args.quick else [(1, 1), (16, 1), (16, 4), (16, 16)]
-    repeats = 1 if args.quick else 3
+    if args.full:
+        sizes = [1 << i for i in range(9, 23)]
+        configs = [(1, 1), (16, 1), (16, 4), (16, 16)]
+        warmup, rounds, repeats = 10, 50, 3
+    else:
+        sizes = [4096] if args.quick else [1 << i for i in range(9, 20)]
+        configs = [(BLOCK_TASKS, streams) for streams in (1, 4, 16, 32)]
+        warmup, rounds, repeats = (1, 3, 1) if args.quick else (5, 20, 1)
     failures = 0
     with (out / "summary.csv").open("w", newline="") as file:
         writer = csv.writer(file)
@@ -109,6 +122,7 @@ def main():
                 "tasks",
                 "streams",
                 "io_count_per_task",
+                "bytes_per_round",
                 "naive_GBps",
                 "batch_GBps",
                 "batch_over_naive",
@@ -117,12 +131,16 @@ def main():
                 "status",
             ]
         )
-        for size in sizes:
-            for tasks, streams in configs:
+        for size_index, size in enumerate(sizes):
+            for config_index, (tasks, streams) in enumerate(configs):
+                count = (
+                    FULL_ROUND_BYTES // (size * tasks) if args.full else IOS_PER_BLOCK
+                )
                 values = {"naive": [], "batch": []}
                 for rep in range(repeats):
                     # Alternate order to limit systematic first-run effects.
-                    for name in list(values) if rep % 2 == 0 else reversed(values):
+                    reverse = (size_index + config_index + rep) % 2
+                    for name in reversed(values) if reverse else values:
                         sample = measure(
                             bench,
                             args.device,
@@ -130,9 +148,11 @@ def main():
                             size,
                             tasks,
                             streams,
+                            count,
                             rep,
                             out,
-                            args.quick,
+                            warmup,
+                            rounds,
                         )
                         if sample is not None:
                             values[name].append(sample)
@@ -152,7 +172,8 @@ def main():
                     size,
                     tasks,
                     streams,
-                    ROUND_BYTES // (size * tasks),
+                    count,
+                    size * tasks * count,
                     naive,
                     batch,
                     ratio,
