@@ -30,9 +30,8 @@
  * --io-count segments whose sizes cycle through the --io-size list, so a
  * multi-entry list measures a mixed workload -- then drains them with
  * Wait and reports the wall time of the whole round as a GB/s figure.
- * The working set never aliases: task t owns a contiguous host and
- * device slice, so the engine may run concurrent jobs on any stream
- * assignment it picks.
+ * The working set never aliases: host data is task-major and device
+ * data is task-major by default, or segment-major with --scatter.
  *
  * The bench owns the Ascend runtime lifecycle -- aclInit, aclrtSetDevice,
  * aclFinalize; the engines take none of it -- and allocates both sides
@@ -114,6 +113,7 @@ struct Options {
     bool huge{false};
     bool interleave{false};
     bool verify{false};
+    bool scatter{false};
     std::size_t warmup{3};
     std::size_t rounds{10};
     Direction direction{Direction::H2D};
@@ -246,7 +246,10 @@ void PrintHelp(std::string_view program)
     fmt::println("Usage: {} [options]", program);
     fmt::println("");
     fmt::println("Options:");
-    fmt::println("  --engine <name>    naive (default) or batch (A5 with CANN batch support)");
+    fmt::println("  --engine <name>    naive (default), batch, bounce or pipeline");
+    fmt::println("                     bounce/pipeline: H2D only, --host-mem aclrt");
+    fmt::println("                     pipeline uses pairs of streams (H2D + D2D)");
+    fmt::println("  --scatter          H2D device layout [io][task], single io size only");
     fmt::println("  --verify           check one full transfer before timing");
     fmt::println("  --host-mem <type>  host memory type: mmap | aclrt (default: mmap)");
     fmt::println(
@@ -305,6 +308,8 @@ Expected<Options> ParseOptions(int argc, char const* const argv[])
             options.interleave = true;
         } else if (arg == "--verify") {
             options.verify = true;
+        } else if (arg == "--scatter") {
+            options.scatter = true;
         } else if (arg == "--warmup") {
             const auto value = takeValue();
             if (!value.HasValue()) { return value.Error(); }
@@ -726,9 +731,162 @@ void DeviceBuffer::Release() noexcept
     base_ = nullptr;
 }
 
+// Benchmark only. BuildWorkload guarantees packed host segments for each task
+// and RunRound submits dense task ids in order, then drains the whole round.
+// As in Store V1's AscendShardIOAggregator, the pipeline alternates two slots
+// per lane. Use ordinary D2D copies instead of FFTS for the scatter stage.
+class StagedH2D {
+public:
+    StagedH2D(const Options& options, const Layout& layout)
+        : pipeline_(options.engine == "pipeline"),
+          bytes_(layout.bytesPerJob),
+          lanes_(options.streams / (pipeline_ ? 2 : 1)),
+          events_(options.tasks)
+    {
+    }
+    StagedH2D(const StagedH2D&) = delete;
+    StagedH2D& operator=(const StagedH2D&) = delete;
+
+    ~StagedH2D()
+    {
+        // Also drain partially submitted tasks on an ACL error.
+        for (auto& lane : lanes_) {
+            if (lane.copy) { aclrtSynchronizeStream(lane.copy); }
+            if (lane.scatter) { aclrtSynchronizeStream(lane.scatter); }
+        }
+        for (auto& event : events_) {
+            if (event.ready) { aclrtDestroyEvent(event.ready); }
+            if (event.done) { aclrtDestroyEvent(event.done); }
+        }
+        for (auto& lane : lanes_) {
+            if (lane.copy) { aclrtDestroyStream(lane.copy); }
+            if (lane.scatter) { aclrtDestroyStream(lane.scatter); }
+        }
+    }
+
+    Status Setup()
+    {
+        for (auto& lane : lanes_) {
+            auto code = aclrtCreateStream(&lane.copy);
+            if (code != ACL_SUCCESS) { return Error("create H2D stream", code); }
+            if (pipeline_) {
+                code = aclrtCreateStream(&lane.scatter);
+                if (code != ACL_SUCCESS) { return Error("create D2D stream", code); }
+            }
+            for (int i = 0; i < (pipeline_ ? 2 : 1); ++i) {
+                const auto st = lane.slots[i].Allocate(bytes_);
+                if (st.Failure()) { return st; }
+            }
+        }
+        // Per-task events avoid re-recording a marker while a different
+        // stream may still be waiting on it. Reuse only after the round.
+        for (auto& event : events_) {
+            auto code = aclrtCreateEvent(&event.done);
+            if (code != ACL_SUCCESS) { return Error("create done event", code); }
+            if (pipeline_) {
+                code = aclrtCreateEvent(&event.ready);
+                if (code != ACL_SUCCESS) { return Error("create ready event", code); }
+            }
+        }
+        return Status::Ok();
+    }
+
+    Status Submit(const std::vector<DmaJob>& jobs)
+    {
+        // Prime one slot per lane. Queue the next H2D *before* submitting
+        // the current task's many D2D calls so host enqueue time does not
+        // unnecessarily delay the next transfer. Both stages are timed.
+        const auto ahead = pipeline_ ? lanes_.size() : 0;
+        for (std::size_t t = 0; t < std::min(ahead, jobs.size()); ++t) {
+            if (auto st = Stage(t, jobs[t]); st.Failure()) { return st; }
+        }
+        for (std::size_t t = 0; t < jobs.size(); ++t) {
+            const auto next = t + ahead;
+            if (next < jobs.size()) {
+                if (auto st = Stage(next, jobs[next]); st.Failure()) { return st; }
+            }
+            if (auto st = Scatter(t, jobs[t]); st.Failure()) { return st; }
+        }
+        return Status::Ok();
+    }
+
+    Status Wait(std::size_t t)
+    {
+        const auto code = aclrtSynchronizeEvent(events_[t].done);
+        return code == ACL_SUCCESS ? Status::Ok() : Error("wait for D2D completion", code);
+    }
+
+private:
+    std::byte* Staging(std::size_t t)
+    {
+        const auto slot = pipeline_ ? (t / lanes_.size()) % 2 : 0;
+        return static_cast<std::byte*>(lanes_[t % lanes_.size()].slots[slot].Base());
+    }
+
+    Status Stage(std::size_t t, const DmaJob& job)
+    {
+        const auto lanes = lanes_.size();
+        auto& lane = lanes_[t % lanes];
+        // The previous consumer of this slot must finish before overwrite.
+        // In single-stream mode FIFO order already enforces both dependencies.
+        if (pipeline_ && t >= 2 * lanes) {
+            const auto free = aclrtStreamWaitEvent(lane.copy, events_[t - 2 * lanes].done);
+            if (free != ACL_SUCCESS) { return Error("wait for free slot", free); }
+        }
+        auto code = aclrtMemcpyAsync(Staging(t), bytes_, job.sources.front(), bytes_,
+                                     ACL_MEMCPY_HOST_TO_DEVICE, lane.copy);
+        if (code != ACL_SUCCESS) { return Error("H2D staging", code); }
+        if (pipeline_) {
+            code = aclrtRecordEvent(events_[t].ready, lane.copy);
+            if (code != ACL_SUCCESS) { return Error("record ready", code); }
+        }
+        return Status::Ok();
+    }
+
+    Status Scatter(std::size_t t, const DmaJob& job)
+    {
+        auto& lane = lanes_[t % lanes_.size()];
+        const auto scatter = pipeline_ ? lane.scatter : lane.copy;
+        auto* staging = Staging(t);
+        auto& event = events_[t];
+        if (pipeline_) {
+            const auto code = aclrtStreamWaitEvent(scatter, event.ready);
+            if (code != ACL_SUCCESS) { return Error("wait for H2D", code); }
+        }
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < job.sizes.size(); ++i) {
+            const auto size = job.sizes[i];
+            const auto code = aclrtMemcpyAsync(job.destinations[i], size, staging + offset, size,
+                                               ACL_MEMCPY_DEVICE_TO_DEVICE, scatter);
+            if (code != ACL_SUCCESS) { return Error("D2D scatter", code); }
+            offset += size;
+        }
+        const auto code = aclrtRecordEvent(event.done, scatter);
+        return code == ACL_SUCCESS ? Status::Ok() : Error("record D2D completion", code);
+    }
+
+    struct Lane {
+        aclrtStream copy{nullptr};
+        aclrtStream scatter{nullptr};
+        DeviceBuffer slots[2];
+    };
+    struct Events {
+        aclrtEvent ready{nullptr};
+        aclrtEvent done{nullptr};
+    };
+    static Status Error(const char* op, aclError code)
+    {
+        return Status::OsApiError("{} failed: acl error {}", op, code);
+    }
+    bool pipeline_;
+    std::size_t bytes_;
+    std::vector<Lane> lanes_;
+    std::vector<Events> events_;
+};
+
 /**
  * @brief Prebuilt transfer plan of one round: tasks DmaJob batches, job
- *        t covering its own contiguous host and device slice so the
+ *        t covering its own contiguous host and disjoint device slices so the
  *        jobs of a round never alias and the engine may run them all in
  *        parallel. Segment sizes cycle through the io size list. The
  *        same plan is resubmitted under the same ids every round.
@@ -736,6 +894,7 @@ void DeviceBuffer::Release() noexcept
 struct Workload {
     std::vector<DmaJob> jobs;
     std::size_t bytesPerRound{0};
+    std::size_t scatterSize{0};
 };
 
 Workload BuildWorkload(const Options& options, const Layout& layout, const HostBuffer& host,
@@ -744,6 +903,7 @@ Workload BuildWorkload(const Options& options, const Layout& layout, const HostB
     Workload workload;
     workload.jobs.resize(options.tasks);
     workload.bytesPerRound = layout.bytesPerRound;
+    workload.scatterSize = options.scatter ? options.ioSizes.front() : 0;
     auto* const hostCursor = static_cast<std::byte*>(host.Base());
     auto* const deviceCursor = static_cast<std::byte*>(device.Base());
     std::size_t offset = 0;
@@ -755,7 +915,8 @@ Workload BuildWorkload(const Options& options, const Layout& layout, const HostB
         for (std::size_t i = 0; i < options.ioCount; ++i) {
             const std::size_t size = options.ioSizes[i % options.ioSizes.size()];
             void* const hostAddress = hostCursor + offset;
-            void* const deviceAddress = deviceCursor + offset;
+            const auto deviceOffset = options.scatter ? (i * options.tasks + t) * size : offset;
+            void* const deviceAddress = deviceCursor + deviceOffset;
             if (options.direction == Direction::H2D) {
                 job.sources.push_back(hostAddress);
                 job.destinations.push_back(deviceAddress);
@@ -770,10 +931,27 @@ Workload BuildWorkload(const Options& options, const Layout& layout, const HostB
     return workload;
 }
 
+Status SubmitAll(StagedH2D& engine, const Workload& workload, Direction)
+{
+    return engine.Submit(workload.jobs);
+}
+
+Status SubmitAll(DmaEngine& engine, const Workload& workload, Direction direction)
+{
+    for (std::size_t t = 0; t < workload.jobs.size(); ++t) {
+        const Status submitted = direction == Direction::H2D
+                                     ? engine.SubmitH2DBatch(t, workload.jobs[t])
+                                     : engine.SubmitD2HBatch(t, workload.jobs[t]);
+        if (submitted.Failure()) { return submitted; }
+    }
+    return Status::Ok();
+}
+
 /** @brief One measured quantity of a round: bytes moved and seconds spent. */
 struct RoundResult {
     std::size_t bytes{0};
     double seconds{0.0};
+    double submitSeconds{0.0};
 };
 
 /**
@@ -782,27 +960,26 @@ struct RoundResult {
  *        overlap in flight, so the round measures dma bandwidth, not
  *        per-call latency.
  */
-Expected<RoundResult> RunRound(DmaEngine& engine, const Workload& workload, Direction direction)
+template <typename Engine>
+Expected<RoundResult> RunRound(Engine& engine, const Workload& workload, Direction direction)
 {
     const auto begin = std::chrono::steady_clock::now();
-    for (std::size_t t = 0; t < workload.jobs.size(); ++t) {
-        const Status submitted = direction == Direction::H2D
-                                     ? engine.SubmitH2DBatch(t, workload.jobs[t])
-                                     : engine.SubmitD2HBatch(t, workload.jobs[t]);
-        if (submitted.Failure()) { return submitted; }
-    }
+    if (auto st = SubmitAll(engine, workload, direction); st.Failure()) { return st; }
+    const auto submittedAt = std::chrono::steady_clock::now();
     for (std::size_t t = 0; t < workload.jobs.size(); ++t) {
         const Status settled = engine.Wait(t);
         if (settled.Failure()) { return settled; }
     }
     const auto end = std::chrono::steady_clock::now();
-    return RoundResult{workload.bytesPerRound, std::chrono::duration<double>(end - begin).count()};
+    return RoundResult{workload.bytesPerRound, std::chrono::duration<double>(end - begin).count(),
+                       std::chrono::duration<double>(submittedAt - begin).count()};
 }
 
-/** Verify the contiguous workload outside timed rounds. For whole-block loads
+/** Verify the workload outside timed rounds. For whole-block loads
  * the payload can span tens of GiB. Keep just one readback window on host. */
-Status Verify(DmaEngine& engine, const Workload& workload, Direction direction,
-              const HostBuffer& host, const DeviceBuffer& device)
+template <typename Engine>
+Status Verify(Engine& engine, const Workload& workload, Direction direction, const HostBuffer& host,
+              const DeviceBuffer& device)
 {
     const auto bytes = workload.bytesPerRound;
     auto* const hostBytes = static_cast<uint8_t*>(host.Base());
@@ -827,8 +1004,22 @@ Status Verify(DmaEngine& engine, const Workload& workload, Direction direction,
         const auto code = aclrtMemcpy(readback.data(), readback.size(), deviceBytes + offset,
                                       length, ACL_MEMCPY_DEVICE_TO_HOST);
         if (code != ACL_SUCCESS) { return Status::OsApiError("verify read: acl error {}", code); }
-        if (std::memcmp(hostBytes + offset, readback.data(), length) != 0) {
-            return Status::InvalidParam("DMA verification failed in window at byte {}", offset);
+        // Invert [io][task] independently of the job pointers, including partial windows.
+        for (std::size_t pos = 0; pos < length;) {
+            const auto dst = offset + pos;
+            auto src = dst;
+            auto n = length - pos;
+            if (const auto size = workload.scatterSize; size != 0) {
+                const auto tasks = workload.jobs.size();
+                const auto task = (dst / size) % tasks;
+                const auto io = (dst / size) / tasks;
+                src = (task * workload.jobs.front().sizes.size() + io) * size + dst % size;
+                n = std::min(n, size - dst % size);
+            }
+            if (std::memcmp(hostBytes + src, readback.data() + pos, n) != 0) {
+                return Status::InvalidParam("DMA verification failed at device offset {}", dst);
+            }
+            pos += n;
         }
     }
     return Status::Ok();
@@ -853,6 +1044,7 @@ void PrintConfig(const Options& options, const Layout& layout)
     fmt::println("direction        : {}", options.direction == Direction::H2D ? "h2d" : "d2h");
     fmt::println("host memory      : {}", hostMem);
     fmt::println("streams          : {}", options.streams);
+    fmt::println("device layout    : {}", options.scatter ? "[io][task]" : "[task][io]");
     fmt::println("tasks            : {}", options.tasks);
     fmt::println("io count         : {} per task", options.ioCount);
     fmt::println("io sizes (bytes) : {}", fmt::join(options.ioSizes, ", "));
@@ -896,6 +1088,40 @@ int Fail(const Status& status)
     return EXIT_FAILURE;
 }
 
+template <typename Engine>
+int Measure(Engine& engine, const Workload& workload, const Options& options,
+            const HostBuffer& host, const DeviceBuffer& device)
+{
+    if (options.verify) {
+        const auto st = Verify(engine, workload, options.direction, host, device);
+        if (st.Failure()) { return Fail(st); }
+        fmt::println("verification passed");
+    }
+
+    for (std::size_t w = 1; w <= options.warmup; ++w) {
+        const auto round = RunRound(engine, workload, options.direction);
+        if (!round.HasValue()) { return Fail(round.Error()); }
+        fmt::println("warmup {}/{}: {} bytes in {:.3f} ms", w, options.warmup, round.Value().bytes,
+                     round.Value().seconds * 1000.0);
+    }
+
+    std::vector<RoundResult> results;
+    results.reserve(options.rounds);
+    for (std::size_t r = 1; r <= options.rounds; ++r) {
+        const auto round = RunRound(engine, workload, options.direction);
+        if (!round.HasValue()) { return Fail(round.Error()); }
+        results.push_back(round.Value());
+        const auto& sample = results.back();
+        fmt::println(
+            "round {}/{}: {} bytes in {:.3f} ms, {:.2f} GB/s, submit {:.3f} ms, "
+            "wait {:.3f} ms",
+            r, options.rounds, sample.bytes, sample.seconds * 1000.0, Bandwidth(sample),
+            sample.submitSeconds * 1000.0, (sample.seconds - sample.submitSeconds) * 1000.0);
+    }
+    PrintSummary(results);
+    return EXIT_SUCCESS;
+}
+
 /** @brief Benchmark body: parse, prepare, warm up, measure, report. */
 int Run(int argc, char const* const argv[])
 {
@@ -916,7 +1142,17 @@ int Run(int argc, char const* const argv[])
     const Layout layout = layoutCreated.Value();
 
     /* reject an unknown engine name before any resource moves */
-    if (!options.engine.empty()) {
+    const bool staged = options.engine == "bounce" || options.engine == "pipeline";
+    if (options.scatter && (options.direction != Direction::H2D || options.ioSizes.size() != 1)) {
+        return Fail(Status::InvalidParam("--scatter requires H2D and one IO size"));
+    }
+    if (staged && (options.direction != Direction::H2D || options.hostMem != HostMem::Aclrt)) {
+        return Fail(Status::InvalidParam("staging requires --direction h2d --host-mem aclrt"));
+    }
+    if (options.engine == "pipeline" && options.streams % 2 != 0) {
+        return Fail(Status::InvalidParam("pipeline needs an even --streams count (2 per lane)"));
+    }
+    if (!staged && !options.engine.empty()) {
         const auto kind = UC::Transfer::DmaEngineKindFromName(options.engine);
         if (!kind.HasValue()) { return Fail(kind.Error()); }
     }
@@ -941,6 +1177,11 @@ int Run(int argc, char const* const argv[])
     if (const Status st = device.Allocate(layout.bytesPerRound); st.Failure()) { return Fail(st); }
 
     const Workload workload = BuildWorkload(options, layout, host, device);
+    if (staged) {
+        StagedH2D engine(options, layout);
+        if (const auto st = engine.Setup(); st.Failure()) { return Fail(st); }
+        return Measure(engine, workload, options, host, device);
+    }
 
     auto created = UC::Transfer::DmaEngineRegistry::Instance().Create(options.engine);
     if (!created.HasValue()) { return Fail(created.Error()); }
@@ -951,32 +1192,11 @@ int Run(int argc, char const* const argv[])
     param.hostBase = host.Base();
     param.hostLength = host.MappedBytes();
     param.nStream = options.streams;
+    param.scope =
+        options.direction == Direction::H2D ? DmaEngine::Scope::H2D : DmaEngine::Scope::D2H;
     if (const Status st = engine->Setup(param); st.Failure()) { return Fail(st); }
 
-    if (options.verify) {
-        const auto st = Verify(*engine, workload, options.direction, host, device);
-        if (st.Failure()) { return Fail(st); }
-        fmt::println("verification passed");
-    }
-
-    for (std::size_t w = 1; w <= options.warmup; ++w) {
-        const auto round = RunRound(*engine, workload, options.direction);
-        if (!round.HasValue()) { return Fail(round.Error()); }
-        fmt::println("warmup {}/{}: {} bytes in {:.3f} ms", w, options.warmup, round.Value().bytes,
-                     round.Value().seconds * 1000.0);
-    }
-
-    std::vector<RoundResult> results;
-    results.reserve(options.rounds);
-    for (std::size_t r = 1; r <= options.rounds; ++r) {
-        const auto round = RunRound(*engine, workload, options.direction);
-        if (!round.HasValue()) { return Fail(round.Error()); }
-        results.push_back(round.Value());
-        fmt::println("round {}/{}: {} bytes in {:.3f} ms, {:.2f} GB/s", r, options.rounds,
-                     round.Value().bytes, round.Value().seconds * 1000.0, Bandwidth(round.Value()));
-    }
-    PrintSummary(results);
-    return EXIT_SUCCESS;
+    return Measure(*engine, workload, options, host, device);
 }
 
 }  // namespace

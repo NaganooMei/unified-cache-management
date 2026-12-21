@@ -17,6 +17,7 @@ import statistics
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 ROOT = Path(__file__).resolve().parents[5]
 BLOCK_TASKS = 65536 // 128
@@ -48,9 +49,28 @@ def build(out):
     return folder / "ucm/v2/test/bench/dma/bench_ascend_dma"
 
 
+class Sample(NamedTuple):
+    bandwidth: float
+    p50_ms: float
+    submit_p50_ms: Optional[float]
+    wait_p50_ms: Optional[float]
+
+
 def measure(
-    bench, device, engine, size, tasks, streams, count, rep, out, warmup, rounds
-):
+    bench,
+    device,
+    engine,
+    size,
+    tasks,
+    streams,
+    count,
+    rep,
+    out,
+    warmup,
+    rounds,
+    *,
+    scatter=False,
+) -> Optional[Sample]:
     round_bytes = size * tasks * count
     log = out / f"{size}_{tasks}_{streams}_{rep}_{engine}.log"
     cmd = [
@@ -77,22 +97,34 @@ def measure(
         "--rounds",
         str(rounds),
     ]
+    if scatter:
+        cmd.append("--scatter")
     with log.open("w") as file:
         print(shlex.join(cmd), file=file, flush=True)
         result = subprocess.run(cmd, stdout=file, stderr=subprocess.STDOUT)
     text = log.read_text(errors="replace")
     times = re.findall(r"^round \d+/\d+: (\d+) bytes in ([\d.]+) ms,", text, re.M)
     avg = re.search(r"^bandwidth: ([\d.]+) GB/s avg", text, re.M)
+    phases = re.findall(r"submit ([\d.]+) ms, wait ([\d.]+) ms", text)
     if (
         result.returncode
         or "verification passed" not in text
         or not avg
         or len(times) != rounds
+        or (
+            scatter
+            and (len(phases) != rounds or "device layout    : [io][task]" not in text)
+        )
         or any(int(n) != round_bytes for n, _ in times)
     ):
         print(f"FAILED {log}", flush=True)
         return None
-    return float(avg[1]), statistics.median(float(ms) for _, ms in times)
+    return Sample(
+        float(avg[1]),
+        statistics.median(float(ms) for _, ms in times),
+        statistics.median(float(s) for s, _ in phases) if phases else None,
+        statistics.median(float(w) for _, w in phases) if phases else None,
+    )
 
 
 def main():
@@ -197,7 +229,7 @@ def main():
                             rounds,
                         )
                         if sample is not None:
-                            values[name].append(sample)
+                            values[name].append((sample.bandwidth, sample.p50_ms))
                 failed = [k for k, v in values.items() if len(v) != repeats]
                 failures += bool(failed)
                 stats = [
