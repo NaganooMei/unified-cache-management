@@ -799,35 +799,37 @@ Expected<RoundResult> RunRound(DmaEngine& engine, const Workload& workload, Dire
     return RoundResult{workload.bytesPerRound, std::chrono::duration<double>(end - begin).count()};
 }
 
-/** Check the contiguous workload with non-repeating segment contents.
- * The reference copy and comparison are outside the timed rounds. */
+/** Verify the contiguous workload outside timed rounds. For whole-block loads
+ * the payload can span tens of GiB. Keep just one readback window on host. */
 Status Verify(DmaEngine& engine, const Workload& workload, Direction direction,
               const HostBuffer& host, const DeviceBuffer& device)
 {
     const auto bytes = workload.bytesPerRound;
-    std::vector<uint8_t> expected(bytes);
-    uint32_t state = 1;
-    for (auto& value : expected) {
-        state = state * 1664525U + 1013904223U;
-        value = static_cast<uint8_t>(state >> 24);
+    auto* const hostBytes = static_cast<uint8_t*>(host.Base());
+    auto* const deviceBytes = static_cast<uint8_t*>(device.Base());
+    constexpr std::size_t kWindow = 4UL << 20;
+    std::vector<uint8_t> readback(std::min(bytes, kWindow));
+    // Distinguish segments even when they are aligned on large powers of two.
+    for (std::size_t i = 0; i < bytes; i += sizeof(uint64_t)) {
+        const uint64_t value = (i + 1) * 0x9e3779b97f4a7c15ULL;
+        std::memcpy(hostBytes + i, &value, std::min(sizeof(value), bytes - i));
     }
-    if (direction == Direction::H2D) {
-        std::memcpy(host.Base(), expected.data(), bytes);
-    } else {
+    if (direction == Direction::D2H) {
         const auto code =
-            aclrtMemcpy(device.Base(), bytes, expected.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+            aclrtMemcpy(deviceBytes, bytes, hostBytes, bytes, ACL_MEMCPY_HOST_TO_DEVICE);
         if (code != ACL_SUCCESS) { return Status::OsApiError("verify seed: acl error {}", code); }
+        std::memset(hostBytes, 0, bytes);
     }
     const auto round = RunRound(engine, workload, direction);
     if (!round.HasValue()) { return round.Error(); }
-    if (direction == Direction::H2D) {
-        std::memset(host.Base(), 0, bytes);
-        const auto code =
-            aclrtMemcpy(host.Base(), bytes, device.Base(), bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    for (std::size_t offset = 0; offset < bytes; offset += kWindow) {
+        const auto length = std::min(kWindow, bytes - offset);
+        const auto code = aclrtMemcpy(readback.data(), readback.size(), deviceBytes + offset,
+                                      length, ACL_MEMCPY_DEVICE_TO_HOST);
         if (code != ACL_SUCCESS) { return Status::OsApiError("verify read: acl error {}", code); }
-    }
-    if (std::memcmp(host.Base(), expected.data(), bytes) != 0) {
-        return Status::InvalidParam("DMA verification failed ({} bytes)", bytes);
+        if (std::memcmp(hostBytes + offset, readback.data(), length) != 0) {
+            return Status::InvalidParam("DMA verification failed in window at byte {}", offset);
+        }
     }
     return Status::Ok();
 }
