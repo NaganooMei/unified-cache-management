@@ -66,6 +66,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
+#include "memory/dma/bench_time.h"
 #include "memory/dma/dma_engine.h"
 #include "memory/dma/dma_engine_registry.h"
 #include "status/status.h"
@@ -81,6 +82,7 @@
 
 namespace {
 
+namespace BT = UC::BenchTime;
 using UC::Expected;
 using UC::Status;
 using UC::Transfer::DmaEngine;
@@ -114,6 +116,7 @@ struct Options {
     bool interleave{false};
     bool verify{false};
     bool scatter{false};
+    bool alignHost{false};
     std::size_t warmup{3};
     std::size_t rounds{10};
     Direction direction{Direction::H2D};
@@ -249,7 +252,8 @@ void PrintHelp(std::string_view program)
     fmt::println("  --engine <name>    naive (default), batch, bounce or pipeline");
     fmt::println("                     bounce/pipeline: H2D only, --host-mem aclrt");
     fmt::println("                     pipeline uses pairs of streams (H2D + D2D)");
-    fmt::println("  --scatter          H2D device layout [io][task], single io size only");
+    fmt::println("  --scatter          H2D device layout [io][task]");
+    fmt::println("  --align-host-4k    pad host stride for --scatter");
     fmt::println("  --verify           check one full transfer before timing");
     fmt::println("  --host-mem <type>  host memory type: mmap | aclrt (default: mmap)");
     fmt::println(
@@ -308,6 +312,8 @@ Expected<Options> ParseOptions(int argc, char const* const argv[])
             options.interleave = true;
         } else if (arg == "--verify") {
             options.verify = true;
+        } else if (arg == "--align-host-4k") {
+            options.alignHost = true;
         } else if (arg == "--scatter") {
             options.scatter = true;
         } else if (arg == "--warmup") {
@@ -378,6 +384,7 @@ Expected<Options> ParseOptions(int argc, char const* const argv[])
 struct Layout {
     std::size_t bytesPerJob{0};
     std::size_t bytesPerRound{0};
+    std::size_t hostStride{0};
     std::size_t maxIoSize{0};
 };
 
@@ -403,6 +410,17 @@ Expected<Layout> ComputeLayout(const Options& options)
     if (layout.bytesPerJob > sizeMax / options.tasks) {
         return Status::InvalidParam("{} tasks x {} bytes per task overflows size_t", options.tasks,
                                     layout.bytesPerJob);
+    }
+    layout.hostStride = layout.bytesPerJob;
+    if (options.alignHost) {
+        if (!options.scatter || layout.bytesPerJob > sizeMax - 4095) {
+            return Status::InvalidParam(
+                "invalid --align-host-4k: requires --scatter and valid size");
+        }
+        layout.hostStride = (layout.bytesPerJob + 4095) / 4096 * 4096;
+        if (layout.hostStride > sizeMax / options.tasks) {
+            return Status::InvalidParam("padded host size overflow");
+        }
     }
     layout.bytesPerRound = layout.bytesPerJob * options.tasks;
     return layout;
@@ -830,13 +848,19 @@ private:
         // The previous consumer of this slot must finish before overwrite.
         // In single-stream mode FIFO order already enforces both dependencies.
         if (pipeline_ && t >= 2 * lanes) {
+            BT::Scope eventTimer(BT::totals.events, BT::totals.eventCalls);
             const auto free = aclrtStreamWaitEvent(lane.copy, events_[t - 2 * lanes].done);
             if (free != ACL_SUCCESS) { return Error("wait for free slot", free); }
         }
-        auto code = aclrtMemcpyAsync(Staging(t), bytes_, job.sources.front(), bytes_,
-                                     ACL_MEMCPY_HOST_TO_DEVICE, lane.copy);
+        aclError code;
+        {
+            BT::Scope copyTimer(BT::totals.h2d, BT::totals.h2dCalls);
+            code = aclrtMemcpyAsync(Staging(t), bytes_, job.sources.front(), bytes_,
+                                    ACL_MEMCPY_HOST_TO_DEVICE, lane.copy);
+        }
         if (code != ACL_SUCCESS) { return Error("H2D staging", code); }
         if (pipeline_) {
+            BT::Scope eventTimer(BT::totals.events, BT::totals.eventCalls);
             code = aclrtRecordEvent(events_[t].ready, lane.copy);
             if (code != ACL_SUCCESS) { return Error("record ready", code); }
         }
@@ -850,17 +874,22 @@ private:
         auto* staging = Staging(t);
         auto& event = events_[t];
         if (pipeline_) {
+            BT::Scope eventTimer(BT::totals.events, BT::totals.eventCalls);
             const auto code = aclrtStreamWaitEvent(scatter, event.ready);
             if (code != ACL_SUCCESS) { return Error("wait for H2D", code); }
         }
-        std::size_t offset = 0;
-        for (std::size_t i = 0; i < job.sizes.size(); ++i) {
-            const auto size = job.sizes[i];
-            const auto code = aclrtMemcpyAsync(job.destinations[i], size, staging + offset, size,
-                                               ACL_MEMCPY_DEVICE_TO_DEVICE, scatter);
-            if (code != ACL_SUCCESS) { return Error("D2D scatter", code); }
-            offset += size;
+        {
+            BT::Scope d2dTimer(BT::totals.d2d, BT::totals.d2dCalls, job.sizes.size());
+            std::size_t offset = 0;
+            for (std::size_t i = 0; i < job.sizes.size(); ++i) {
+                const auto size = job.sizes[i];
+                const auto code = aclrtMemcpyAsync(job.destinations[i], size, staging + offset,
+                                                   size, ACL_MEMCPY_DEVICE_TO_DEVICE, scatter);
+                if (code != ACL_SUCCESS) { return Error("D2D scatter", code); }
+                offset += size;
+            }
         }
+        BT::Scope eventTimer(BT::totals.events, BT::totals.eventCalls);
         const auto code = aclrtRecordEvent(event.done, scatter);
         return code == ACL_SUCCESS ? Status::Ok() : Error("record D2D completion", code);
     }
@@ -894,7 +923,8 @@ private:
 struct Workload {
     std::vector<DmaJob> jobs;
     std::size_t bytesPerRound{0};
-    std::size_t scatterSize{0};
+    std::size_t hostStride{0};
+    bool scatter{false};
 };
 
 Workload BuildWorkload(const Options& options, const Layout& layout, const HostBuffer& host,
@@ -903,19 +933,21 @@ Workload BuildWorkload(const Options& options, const Layout& layout, const HostB
     Workload workload;
     workload.jobs.resize(options.tasks);
     workload.bytesPerRound = layout.bytesPerRound;
-    workload.scatterSize = options.scatter ? options.ioSizes.front() : 0;
+    workload.scatter = options.scatter;
+    workload.hostStride = layout.hostStride;
     auto* const hostCursor = static_cast<std::byte*>(host.Base());
     auto* const deviceCursor = static_cast<std::byte*>(device.Base());
-    std::size_t offset = 0;
     for (std::size_t t = 0; t < options.tasks; ++t) {
+        std::size_t offset = 0;
         DmaJob& job = workload.jobs[t];
         job.sources.reserve(options.ioCount);
         job.destinations.reserve(options.ioCount);
         job.sizes.reserve(options.ioCount);
         for (std::size_t i = 0; i < options.ioCount; ++i) {
             const std::size_t size = options.ioSizes[i % options.ioSizes.size()];
-            void* const hostAddress = hostCursor + offset;
-            const auto deviceOffset = options.scatter ? (i * options.tasks + t) * size : offset;
+            void* const hostAddress = hostCursor + t * layout.hostStride + offset;
+            const auto deviceOffset = options.scatter ? offset * options.tasks + t * size
+                                                      : layout.bytesPerJob * t + offset;
             void* const deviceAddress = deviceCursor + deviceOffset;
             if (options.direction == Direction::H2D) {
                 job.sources.push_back(hostAddress);
@@ -963,14 +995,27 @@ struct RoundResult {
 template <typename Engine>
 Expected<RoundResult> RunRound(Engine& engine, const Workload& workload, Direction direction)
 {
+    BT::totals = {};
+    const auto startStamp = BT::enabled ? BT::Now() : BT::Stamp{};
     const auto begin = std::chrono::steady_clock::now();
     if (auto st = SubmitAll(engine, workload, direction); st.Failure()) { return st; }
     const auto submittedAt = std::chrono::steady_clock::now();
+    const auto submitStamp = BT::enabled ? BT::Now() : BT::Stamp{};
     for (std::size_t t = 0; t < workload.jobs.size(); ++t) {
         const Status settled = engine.Wait(t);
         if (settled.Failure()) { return settled; }
     }
     const auto end = std::chrono::steady_clock::now();
+    if (BT::enabled) {
+        const auto stopStamp = BT::Now();
+        const auto& m = BT::totals;
+        // Reporting happens outside the timing interval. Durations are ns.
+        fmt::println("host_ns {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                     stopStamp.wall - startStamp.wall, stopStamp.cpu - startStamp.cpu,
+                     submitStamp.wall - startStamp.wall, submitStamp.cpu - startStamp.cpu,
+                     m.h2d.wall, m.h2d.cpu, m.d2d.wall, m.d2d.cpu, m.events.wall, m.events.cpu,
+                     m.h2dCalls, m.d2dCalls, m.eventCalls);
+    }
     return RoundResult{workload.bytesPerRound, std::chrono::duration<double>(end - begin).count(),
                        std::chrono::duration<double>(submittedAt - begin).count()};
 }
@@ -987,9 +1032,10 @@ Status Verify(Engine& engine, const Workload& workload, Direction direction, con
     constexpr std::size_t kWindow = 4UL << 20;
     std::vector<uint8_t> readback(std::min(bytes, kWindow));
     // Distinguish segments even when they are aligned on large powers of two.
-    for (std::size_t i = 0; i < bytes; i += sizeof(uint64_t)) {
+    const auto hostBytesUsed = workload.hostStride * workload.jobs.size();
+    for (std::size_t i = 0; i < hostBytesUsed; i += sizeof(uint64_t)) {
         const uint64_t value = (i + 1) * 0x9e3779b97f4a7c15ULL;
-        std::memcpy(hostBytes + i, &value, std::min(sizeof(value), bytes - i));
+        std::memcpy(hostBytes + i, &value, std::min(sizeof(value), hostBytesUsed - i));
     }
     if (direction == Direction::D2H) {
         const auto code =
@@ -999,6 +1045,7 @@ Status Verify(Engine& engine, const Workload& workload, Direction direction, con
     }
     const auto round = RunRound(engine, workload, direction);
     if (!round.HasValue()) { return round.Error(); }
+    std::size_t io = 0, task = 0, hostOffset = 0, within = 0;
     for (std::size_t offset = 0; offset < bytes; offset += kWindow) {
         const auto length = std::min(kWindow, bytes - offset);
         const auto code = aclrtMemcpy(readback.data(), readback.size(), deviceBytes + offset,
@@ -1009,12 +1056,19 @@ Status Verify(Engine& engine, const Workload& workload, Direction direction, con
             const auto dst = offset + pos;
             auto src = dst;
             auto n = length - pos;
-            if (const auto size = workload.scatterSize; size != 0) {
-                const auto tasks = workload.jobs.size();
-                const auto task = (dst / size) % tasks;
-                const auto io = (dst / size) / tasks;
-                src = (task * workload.jobs.front().sizes.size() + io) * size + dst % size;
-                n = std::min(n, size - dst % size);
+            if (workload.scatter) {
+                const auto size = workload.jobs.front().sizes[io];
+                src = task * workload.hostStride + hostOffset + within;
+                n = std::min(n, size - within);
+                within += n;
+                if (within == size) {
+                    within = 0;
+                    if (++task == workload.jobs.size()) {
+                        task = 0;
+                        hostOffset += size;
+                        ++io;
+                    }
+                }
             }
             if (std::memcmp(hostBytes + src, readback.data() + pos, n) != 0) {
                 return Status::InvalidParam("DMA verification failed at device offset {}", dst);
@@ -1049,6 +1103,7 @@ void PrintConfig(const Options& options, const Layout& layout)
     fmt::println("io count         : {} per task", options.ioCount);
     fmt::println("io sizes (bytes) : {}", fmt::join(options.ioSizes, ", "));
     fmt::println("bytes per task   : {}", layout.bytesPerJob);
+    fmt::println("host stride      : {}", layout.hostStride);
     fmt::println("bytes per round  : {}", layout.bytesPerRound);
     fmt::println("warmup rounds    : {}", options.warmup);
     fmt::println("test rounds      : {}", options.rounds);
@@ -1106,6 +1161,10 @@ int Measure(Engine& engine, const Workload& workload, const Options& options,
     }
 
     std::vector<RoundResult> results;
+    BT::enabled = std::getenv("UCM_BENCH_HOST_TIMING") != nullptr;
+    if (BT::enabled && options.direction != Direction::H2D) {
+        return Fail(Status::InvalidParam("host timing requires H2D"));
+    }
     results.reserve(options.rounds);
     for (std::size_t r = 1; r <= options.rounds; ++r) {
         const auto round = RunRound(engine, workload, options.direction);
@@ -1143,8 +1202,8 @@ int Run(int argc, char const* const argv[])
 
     /* reject an unknown engine name before any resource moves */
     const bool staged = options.engine == "bounce" || options.engine == "pipeline";
-    if (options.scatter && (options.direction != Direction::H2D || options.ioSizes.size() != 1)) {
-        return Fail(Status::InvalidParam("--scatter requires H2D and one IO size"));
+    if (options.scatter && options.direction != Direction::H2D) {
+        return Fail(Status::InvalidParam("--scatter requires H2D"));
     }
     if (staged && (options.direction != Direction::H2D || options.hostMem != HostMem::Aclrt)) {
         return Fail(Status::InvalidParam("staging requires --direction h2d --host-mem aclrt"));
@@ -1168,8 +1227,8 @@ int Run(int argc, char const* const argv[])
     PrintConfig(options, layout);
 
     HostBuffer host;
-    if (const Status st =
-            host.Allocate(layout.bytesPerRound, options.hostMem, options.huge, options.interleave);
+    if (const Status st = host.Allocate(layout.hostStride * options.tasks, options.hostMem,
+                                        options.huge, options.interleave);
         st.Failure()) {
         return Fail(st);
     }

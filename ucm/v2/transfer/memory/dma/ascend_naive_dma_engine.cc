@@ -31,9 +31,11 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "bench_time.h"
 #include "dma_engine.h"
 #include "dma_engine_registry.h"
 
+namespace BT = UC::BenchTime;
 namespace UC::Transfer {
 namespace {
 
@@ -456,6 +458,7 @@ Status NaiveDmaEngine::Submit(std::size_t jobId, const DmaJob& job, aclrtMemcpyK
         }
     }
     for (std::size_t i = 0; i < used && code == ACL_SUCCESS; ++i) {
+        BT::Scope eventTimer(BT::totals.events, BT::totals.eventCalls);
         code = aclrtRecordEvent(completions[i].second, streams_[lane][(base + i) % n]);
     }
     if (code != ACL_SUCCESS) { return AbortSubmit(jobId, completions, code, lane); }
@@ -539,6 +542,7 @@ Status NaiveDmaEngine::RegisterJob(std::size_t jobId, const std::vector<JobCompl
 aclError NaiveDmaEngine::EnqueueCopies(const DmaJob& job, aclrtMemcpyKind kind, aclrtStream stream,
                                        std::size_t start, std::size_t count)
 {
+    BT::Scope copyTimer(BT::totals.h2d, BT::totals.h2dCalls, count);
     for (std::size_t i = 0; i < count; ++i) {
         const aclError code =
             aclrtMemcpyAsync(job.destinations[start + i], job.sizes[start + i],
@@ -606,6 +610,7 @@ private:
         const aclrtMemLocation host{0, ACL_MEM_LOCATION_TYPE_HOST};
         attr.srcLoc = kind == ACL_MEMCPY_HOST_TO_DEVICE ? host : device;
         attr.dstLoc = kind == ACL_MEMCPY_HOST_TO_DEVICE ? device : host;
+        BT::Scope copyTimer(BT::totals.h2d, BT::totals.h2dCalls);
         std::size_t first = 0;
 #if UCM_ASCEND_BATCH_API == 2
         return aclrtMemcpyBatchAsyncV2(dst_.data(), limits_.data(), src_.data(), sizes_.data(),
