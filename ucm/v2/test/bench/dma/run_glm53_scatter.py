@@ -177,7 +177,7 @@ def run_child(args):
     print("samples=" + json.dumps(samples))
 
 
-def build(out):
+def build(out, stem="glm53_scatter"):
     roots = [
         os.environ.get(k)
         for k in ("ASCEND_HOME_PATH", "ASCEND_CANN_PACKAGE_PATH", "ASCEND_TOOLKIT_HOME")
@@ -201,7 +201,7 @@ def build(out):
         raise SystemExit(
             "Source CANN set_env.sh or point ASCEND_HOME_PATH at the development toolkit"
         )
-    lib = out / "glm53_scatter.so"
+    lib = out / f"{stem}.so"
     cmd = [
         os.environ.get("CXX", "g++"),
         "-std=c++17",
@@ -209,7 +209,7 @@ def build(out):
         "-fPIC",
         "-shared",
         "-pthread",
-        str(HERE / "glm53_scatter.cc"),
+        str(HERE / f"{stem}.cc"),
         "-I" + str(cann / "include"),
         "-L" + str(cann / "lib64"),
         "-lacl_rt",
