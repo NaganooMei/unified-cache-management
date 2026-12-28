@@ -300,11 +300,11 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
             return f"{r['GBps']:.2f}"
         return "—" if mk not in active_modes else "FAIL"
 
-    def fmt_ms(r):
-        return f"{r['submit_p50_ms']:.2f}" if r else "—"
+    def fmt_wall(r):
+        return f"{r['wall_p50_ms']:.2f}" if r else "—"
 
-    def fmt_wt(r):
-        return f"{r['wait_p50_ms']:.2f}" if r else "—"
+    def fmt_sub(r):
+        return f"{r['submit_p50_ms']:.2f}" if r else "—"
 
     if whole_schemes:
         has_map_a = "registerv2_mapped" in args.whole_mem_modes
@@ -312,7 +312,7 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
         if has_map_a:
             lines.extend(
                 [
-                    "| 方案 | MallocHost GB/s | RegisterV2 GB/s | RegV2+Mapped GB/s | RegV2 vs Malloc | Mapped vs RegV2 | 提交耗时 (M / P / M+P) ms | 等待耗时 (M / P / M+P) ms |",
+                    "| 方案 | MallocHost GB/s | RegisterV2 GB/s | RegV2+Mapped GB/s | RegV2 vs Malloc | Mapped vs RegV2 | 端到端 Wall (M / P / M+P) ms | 提交 Submit (M / P / M+P) ms |",
                     "|---|---:|---:|---:|---:|---:|---|---|",
                 ]
             )
@@ -326,12 +326,12 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
                     f"| {sid}. {scheme_label(sid)} | {fmt_gb(m, 'mallochost', args.whole_mem_modes)} | "
                     f"{fmt_gb(p, 'registerv2', args.whole_mem_modes)} | "
                     f"{fmt_gb(pm, 'registerv2_mapped', args.whole_mem_modes)} | {d_pm} | {d_mp} | "
-                    f"{fmt_ms(m)} / {fmt_ms(p)} / {fmt_ms(pm)} | {fmt_wt(m)} / {fmt_wt(p)} / {fmt_wt(pm)} |"
+                    f"{fmt_wall(m)} / {fmt_wall(p)} / {fmt_wall(pm)} | {fmt_sub(m)} / {fmt_sub(p)} / {fmt_sub(pm)} |"
                 )
         else:
             lines.extend(
                 [
-                    "| 方案 | MallocHost GB/s | RegisterV2 GB/s | 性能变化 | 两者提交耗时 | 两者等待耗时 |",
+                    "| 方案 | MallocHost GB/s | RegisterV2 GB/s | 性能变化 | 两者端到端 Wall | 两者提交 Submit |",
                     "|---|---:|---:|---:|---|---|",
                 ]
             )
@@ -342,7 +342,7 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
                 lines.append(
                     f"| {sid}. {scheme_label(sid)} | {fmt_gb(m, 'mallochost', args.whole_mem_modes)} | "
                     f"{fmt_gb(p, 'registerv2', args.whole_mem_modes)} | {d_pm} | "
-                    f"{fmt_ms(m)} / {fmt_ms(p)} ms | {fmt_wt(m)} / {fmt_wt(p)} ms |"
+                    f"{fmt_wall(m)} / {fmt_wall(p)} ms | {fmt_sub(m)} / {fmt_sub(p)} ms |"
                 )
 
         lines.extend(
@@ -350,7 +350,7 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
                 "",
                 "### Part A 逐 Repeat 稳定性明细（r1 / r2 / r3）",
                 "",
-                "| 方案 | 内存形态 | r1 GB/s (Sub/Wait ms) | r2 GB/s (Sub/Wait ms) | r3 GB/s (Sub/Wait ms) | 极差比 (Max/Min) |",
+                "| 方案 | 内存形态 | r1 GB/s (Wall/Sub ms) | r2 GB/s (Wall/Sub ms) | r3 GB/s (Wall/Sub ms) | 极差比 (Max/Min) |",
                 "|---|---|---|---|---|---:|",
             ]
         )
@@ -371,7 +371,7 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
                     if r:
                         gbs.append(r["GBps"])
                         cells.append(
-                            f"{r['GBps']:.2f} ({r['submit_p50_ms']:.1f}/{r['wait_p50_ms']:.1f})"
+                            f"{r['GBps']:.2f} ({r['wall_p50_ms']:.1f}/{r['submit_p50_ms']:.1f})"
                         )
                     else:
                         cells.append("—")
@@ -387,7 +387,7 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
         if has_map_b:
             lines.extend(
                 [
-                    "| 方案 | MallocHost GB/s | RegisterV2 GB/s | RegV2+Mapped GB/s | RegV2 vs Malloc | Mapped vs RegV2 | 提交耗时 (M / P / M+P) ms | 等待耗时 (M / P / M+P) ms |",
+                    "| 方案 | MallocHost GB/s | RegisterV2 GB/s | RegV2+Mapped GB/s | RegV2 vs Malloc | Mapped vs RegV2 | 端到端 Wall (M / P / M+P) ms | 提交 Submit (M / P / M+P) ms |",
                     "|---|---:|---:|---:|---:|---:|---|---|",
                 ]
             )
@@ -401,12 +401,12 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
                     f"| {sid}. {scheme_label(sid)} | {fmt_gb(m, 'mallochost', args.layer_mem_modes)} | "
                     f"{fmt_gb(p, 'registerv2', args.layer_mem_modes)} | "
                     f"{fmt_gb(pm, 'registerv2_mapped', args.layer_mem_modes)} | {d_pm} | {d_mp} | "
-                    f"{fmt_ms(m)} / {fmt_ms(p)} / {fmt_ms(pm)} | {fmt_wt(m)} / {fmt_wt(p)} / {fmt_wt(pm)} |"
+                    f"{fmt_wall(m)} / {fmt_wall(p)} / {fmt_wall(pm)} | {fmt_sub(m)} / {fmt_sub(p)} / {fmt_sub(pm)} |"
                 )
         else:
             lines.extend(
                 [
-                    "| 方案 | MallocHost GB/s | RegisterV2 GB/s | 性能变化 | 两者提交耗时 | 两者等待耗时 |",
+                    "| 方案 | MallocHost GB/s | RegisterV2 GB/s | 性能变化 | 两者端到端 Wall | 两者提交 Submit |",
                     "|---|---:|---:|---:|---|---|",
                 ]
             )
@@ -417,7 +417,7 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
                 lines.append(
                     f"| {sid}. {scheme_label(sid)} | {fmt_gb(m, 'mallochost', args.layer_mem_modes)} | "
                     f"{fmt_gb(p, 'registerv2', args.layer_mem_modes)} | {d_pm} | "
-                    f"{fmt_ms(m)} / {fmt_ms(p)} ms | {fmt_wt(m)} / {fmt_wt(p)} ms |"
+                    f"{fmt_wall(m)} / {fmt_wall(p)} ms | {fmt_sub(m)} / {fmt_sub(p)} ms |"
                 )
 
         # Whole-packed vs Layer-packed ceiling comparison when both exist
@@ -427,7 +427,7 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
                     "",
                     "### 整存取纯大块 H2D (6.90 MB) vs Layerwise 纯单块 H2D (82~98.5 KB, 78 层同步)",
                     "",
-                    "| 内存形态 | 整存取纯大块 GB/s (Sub/Wait ms) | Layerwise 纯单块 GB/s (Sub/Wait ms) | 带宽变化 |",
+                    "| 内存形态 | 整存取纯大块 GB/s (Wall/Sub ms) | Layerwise 纯单块 GB/s (Wall/Sub ms) | 带宽变化 |",
                     "|---|---|---|---|",
                 ]
             )
@@ -438,7 +438,7 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
                 if not (w or l):
                     continue
                 fmt_wl = lambda r: (
-                    f"{r['GBps']:.2f} GB/s ({r['submit_p50_ms']:.2f}/{r['wait_p50_ms']:.2f} ms)"
+                    f"{r['GBps']:.2f} GB/s ({r['wall_p50_ms']:.2f}/{r['submit_p50_ms']:.2f} ms)"
                     if r
                     else "—"
                 )
@@ -450,7 +450,7 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
                 "",
                 "### Part B 逐 Repeat 稳定性明细（r1 / r2 / r3）",
                 "",
-                "| 方案 | 内存形态 | r1 GB/s (Sub/Wait ms) | r2 GB/s (Sub/Wait ms) | r3 GB/s (Sub/Wait ms) | 极差比 (Max/Min) |",
+                "| 方案 | 内存形态 | r1 GB/s (Wall/Sub ms) | r2 GB/s (Wall/Sub ms) | r3 GB/s (Wall/Sub ms) | 极差比 (Max/Min) |",
                 "|---|---|---|---|---|---:|",
             ]
         )
@@ -471,7 +471,7 @@ def write_report(out, summary_rows, means, failed, args, selected_cpu, numa_reco
                     if r:
                         gbs.append(r["GBps"])
                         cells.append(
-                            f"{r['GBps']:.2f} ({r['submit_p50_ms']:.1f}/{r['wait_p50_ms']:.1f})"
+                            f"{r['GBps']:.2f} ({r['wall_p50_ms']:.1f}/{r['submit_p50_ms']:.1f})"
                         )
                     else:
                         cells.append("—")

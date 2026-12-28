@@ -303,14 +303,14 @@ def write_report(out, means, failed, args, selected_cpu, numa_records):
         "",
         "## 一、核心对照表（同一方案不同 Host 内存形态）",
         "",
-        f"带宽按有效字节数除以每轮平均墙钟时间计算（取 {args.repeats} 次独立重复均值）；提交与等待时间为 P50（ms）。",
+        f"带宽按有效字节数除以每轮平均墙钟时间计算（取 {args.repeats} 次独立重复均值）；端到端（Wall）与提交（Submit）时间为 P50（ms）。",
         "",
     ]
 
     if has_mapped:
         lines.extend(
             [
-                "| 方案 | MallocHost GB/s | RegisterV2 GB/s | RegV2+Mapped GB/s | RegV2 vs Malloc | Mapped vs RegV2 | 提交耗时 (M / P / M+P) ms | 等待耗时 (M / P / M+P) ms |",
+                "| 方案 | MallocHost GB/s | RegisterV2 GB/s | RegV2+Mapped GB/s | RegV2 vs Malloc | Mapped vs RegV2 | 端到端 Wall (M / P / M+P) ms | 提交 Submit (M / P / M+P) ms |",
                 "|---|---:|---:|---:|---:|---:|---|---|",
             ]
         )
@@ -322,18 +322,18 @@ def write_report(out, means, failed, args, selected_cpu, numa_records):
             if not (m or p or pm):
                 continue
             f_gb = lambda r, mk: f"{r['GBps']:.2f}" if r else ("—" if mk not in args.mem_modes else "FAIL")
+            f_wall = lambda r: f"{r['wall_p50_ms']:.2f}" if r else "—"
             f_sub = lambda r: f"{r['submit_p50_ms']:.2f}" if r else "—"
-            f_wt = lambda r: f"{r['wait_p50_ms']:.2f}" if r else "—"
             d_pm = pct_delta(p["GBps"], m["GBps"]) if (p and m) else "—"
             d_mp = pct_delta(pm["GBps"], p["GBps"]) if (pm and p) else "—"
             lines.append(
                 f"| {sid}. {label} | {f_gb(m, 'mallochost')} | {f_gb(p, 'registerv2')} | {f_gb(pm, 'registerv2_mapped')} | {d_pm} | {d_mp} | "
-                f"{f_sub(m)} / {f_sub(p)} / {f_sub(pm)} | {f_wt(m)} / {f_wt(p)} / {f_wt(pm)} |"
+                f"{f_wall(m)} / {f_wall(p)} / {f_wall(pm)} | {f_sub(m)} / {f_sub(p)} / {f_sub(pm)} |"
             )
     else:
         lines.extend(
             [
-                "| 方案 | MallocHost GB/s | RegisterV2 GB/s | 性能变化 | 两者提交耗时 | 两者等待耗时 |",
+                "| 方案 | MallocHost GB/s | RegisterV2 GB/s | 性能变化 | 两者端到端 Wall | 两者提交 Submit |",
                 "|---|---:|---:|---:|---|---|",
             ]
         )
@@ -344,12 +344,12 @@ def write_report(out, means, failed, args, selected_cpu, numa_records):
             if not (m or p):
                 continue
             f_gb = lambda r, mk: f"{r['GBps']:.2f}" if r else ("—" if mk not in args.mem_modes else "FAIL")
+            f_wall = lambda r: f"{r['wall_p50_ms']:.2f} ms" if r else "—"
             f_sub = lambda r: f"{r['submit_p50_ms']:.2f} ms" if r else "—"
-            f_wt = lambda r: f"{r['wait_p50_ms']:.2f} ms" if r else "—"
             delta = pct_delta(p["GBps"], m["GBps"]) if (p and m) else "—"
             lines.append(
                 f"| {sid}. {label} | {f_gb(m, 'mallochost')} | {f_gb(p, 'registerv2')} | {delta} | "
-                f"{f_sub(m)} / {f_sub(p)} | {f_wt(m)} / {f_wt(p)} |"
+                f"{f_wall(m)} / {f_wall(p)} | {f_sub(m)} / {f_sub(p)} |"
             )
 
     lines.extend(
