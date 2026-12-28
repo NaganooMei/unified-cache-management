@@ -8,6 +8,7 @@ Each process runs verification and warmup before base and profiled samples.
 import argparse
 import csv
 import ctypes as ct
+from enum import IntEnum
 import json
 import os
 import shutil
@@ -19,18 +20,49 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SIZES = [16384, 512, 83968] * 2 + [16384, 512, 83968, 83968, 83968, 83968] * 19
-# D2D engine, pipeline, submitters. Four independent lanes in every case.
+
+
+class Mode(IntEnum):
+    BOUNCE = 0
+    PIPE = 1
+    PACKED = 2
+    RESIDENT = 3
+    DIRECT = 4
+
+
+# Use Triton, transfer mode, submitters. Four independent lanes in every case.
 CASES = {
-    "async-bounce": (False, False, 1),
-    "async-pipe-1t": (False, True, 1),
-    "async-pipe-2t": (False, True, 2),
-    "async-pipe-4t": (False, True, 4),
-    "triton-bounce": (True, False, 1),
-    "triton-pipe": (True, True, 1),
+    "async-bounce": (False, Mode.BOUNCE, 1),
+    "async-pipe-1t": (False, Mode.PIPE, 1),
+    "async-pipe-2t": (False, Mode.PIPE, 2),
+    "async-pipe-4t": (False, Mode.PIPE, 4),
+    "triton-bounce": (True, Mode.BOUNCE, 1),
+    "triton-pipe": (True, Mode.PIPE, 1),
 }
+ORIGINAL = tuple(CASES)
+EXTRA = {
+    "packed-h2d": (False, Mode.PACKED, 1),
+    "direct-1t": (False, Mode.DIRECT, 1),
+    "direct-4t": (False, Mode.DIRECT, 4),
+    "async-only": (False, Mode.RESIDENT, 1),
+    "triton-only": (True, Mode.RESIDENT, 1),
+}
+CASES.update(EXTRA)
+DIAGNOSTICS = (*EXTRA, "async-pipe-1t", "async-pipe-4t", "triton-pipe")
 U64P = ct.POINTER(ct.c_uint64)
 Prepare = ct.CFUNCTYPE(ct.c_int, U64P, U64P)
 Launch = ct.CFUNCTYPE(ct.c_int, ct.c_int)
+
+
+class Span(ct.Structure):
+    _fields_ = [
+        (name, ct.c_uint64)
+        for name in ("cpu_start_ns", "cpu_end_ns", "device_start_us", "device_end_us")
+    ]
+
+
+class Trace(ct.Structure):
+    _fields_ = [("h2d", Span), ("scatter", Span)]
 
 
 class Sample(ct.Structure):
@@ -47,7 +79,7 @@ class Sample(ct.Structure):
 
 
 def run_child(args):
-    use_kernel, pipeline, threads = CASES[args.case]
+    use_kernel, mode, threads = CASES[args.case]
     streams, prepare, launch = None, Prepare(), Launch()
     if use_kernel:
         from glm53_scatter_triton import Scatter
@@ -63,14 +95,18 @@ def run_child(args):
         Prepare,
         Launch,
         ct.POINTER(Sample),
+        ct.POINTER(Trace),
+        ct.POINTER(ct.c_double),
     ]
     run.restype = ct.c_int
     data = (Sample * (2 * args.rounds))()
+    trace = (Trace * args.blocks)() if args.timeline else None
+    trace_ms = ct.c_double()
     rc = run(
         args.device,
         args.blocks,
         threads,
-        int(pipeline),
+        int(mode),
         args.warmup,
         args.rounds,
         (ct.c_int32 * len(SIZES))(*SIZES),
@@ -78,21 +114,49 @@ def run_child(args):
         prepare,
         launch,
         data,
+        trace,
+        ct.byref(trace_ms),
     )
     if rc:
         raise RuntimeError(f"{args.case} failed rc={rc}")
+    if trace is not None:
+        spans = []
+        for block, pair in enumerate(trace):
+            for stage, interval in (("h2d", pair.h2d), ("scatter", pair.scatter)):
+                spans.append(
+                    dict(
+                        block=block,
+                        lane=block % 4,
+                        worker=block % threads,
+                        stage=stage,
+                        **{k: getattr(interval, k) for k, _ in Span._fields_},
+                    )
+                )
+        save(args.lib.parent / f"{args.case}-timeline.csv", spans)
+        print("verified trace_ms=" + str(trace_ms.value))
+        return
+    h2d_count = (
+        0
+        if mode == Mode.RESIDENT
+        else args.blocks * (len(SIZES) if mode == Mode.DIRECT else 1)
+    )
+    scatter_count = (
+        0
+        if mode in (Mode.DIRECT, Mode.PACKED)
+        else args.blocks * (1 if use_kernel else len(SIZES))
+    )
     samples = []
     for i, sample in enumerate(data):
         if (
-            sample.h2d_calls != args.blocks
-            or sample.scatter_calls != args.blocks * (1 if use_kernel else len(SIZES))
+            sample.h2d_calls != h2d_count
+            or sample.scatter_calls != scatter_count
             or not (0 < sample.submit_ms <= sample.elapsed_ms)
         ):
             raise RuntimeError(f"Invalid timing or transfer count in sample {i}")
         profile = int(i >= args.rounds)
         row = dict(
             case=args.case,
-            streams=8 if pipeline else 4,
+            streams=8 if mode == Mode.PIPE else 4,
             threads=threads,
             blocks=args.blocks,
             bytes=args.blocks * sum(SIZES),
@@ -203,7 +267,17 @@ def main():
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--rounds", type=int, default=20)
     p.add_argument("--repeats", type=int, default=3)
-    p.add_argument("--suite", choices=("all", "native", "triton"), default="all")
+    p.add_argument(
+        "--suite",
+        choices=("all", "native", "triton", "diagnose", "extra"),
+        default="all",
+        help="all/native/triton preserve the original suite. diagnose adds isolated stages, direct H2D and pipeline controls. extra runs only the five new controls.",
+    )
+    p.add_argument(
+        "--timeline",
+        action="store_true",
+        help="record a separate device/CPU timeline for each selected pipeline after timing",
+    )
     p.add_argument("--case", choices=CASES, help=argparse.SUPPRESS)
     p.add_argument("--lib", type=Path, help=argparse.SUPPRESS)
     args = p.parse_args()
@@ -233,9 +307,35 @@ def main():
     )
     cases = [
         c
-        for c, (kernel, _, _) in CASES.items()
-        if args.suite == "all" or kernel == (args.suite == "triton")
+        for c in ORIGINAL
+        if args.suite == "all" or CASES[c][0] == (args.suite == "triton")
     ]
+    if args.suite in ("diagnose", "extra"):
+        cases = list(DIAGNOSTICS if args.suite == "diagnose" else EXTRA)
+    if args.timeline and not any(CASES[c][1] == Mode.PIPE for c in cases):
+        p.error(
+            "--timeline needs pipeline cases. Use --suite diagnose instead of extra."
+        )
+
+    def command(case):
+        return [
+            sys.executable,
+            "-u",
+            str(Path(__file__).resolve()),
+            "--case",
+            case,
+            "--lib",
+            str(lib),
+            "--device",
+            str(args.device),
+            "--blocks",
+            str(args.blocks),
+            "--warmup",
+            str(args.warmup),
+            "--rounds",
+            str(args.rounds),
+        ]
+
     rows, failed = [], []
     # Interleave repeats across cases. A missing Triton installation must not
     # invalidate the independent native measurements.
@@ -244,23 +344,7 @@ def main():
             if case in failed:
                 continue
             stem = out / f"{case}-{repeat}"
-            cmd = [
-                sys.executable,
-                "-u",
-                str(Path(__file__).resolve()),
-                "--case",
-                case,
-                "--lib",
-                str(lib),
-                "--device",
-                str(args.device),
-                "--blocks",
-                str(args.blocks),
-                "--warmup",
-                str(args.warmup),
-                "--rounds",
-                str(args.rounds),
-            ]
+            cmd = command(case)
             print(f"{case} repeat {repeat}/{args.repeats}", flush=True)
             with stem.with_suffix(".log").open("w") as log:
                 result = subprocess.run(
@@ -316,6 +400,39 @@ def main():
     if means:
         save(out / "means.csv", means)
         print((out / "means.csv").read_text())
+        if args.timeline or args.suite in ("diagnose", "extra"):
+            from glm53_timeline import report, analyze
+
+            timelines = {}
+            if args.timeline:
+                for row in means:
+                    case = row["case"]
+                    if CASES[case][1] != Mode.PIPE:
+                        continue
+                    print("Extra trace:", case, flush=True)
+                    path = out / f"{case}-timeline.log"
+                    with path.open("w") as log:
+                        rc = subprocess.run(
+                            command(case) + ["--timeline"],
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            env=env,
+                        ).returncode
+                    try:
+                        if rc:
+                            raise ValueError(f"exit {rc}, see {path}")
+                        ms = next(
+                            float(s.split("=")[1])
+                            for s in path.read_text(errors="replace").splitlines()
+                            if s.startswith("verified trace_ms=")
+                        )
+                        timelines[case] = analyze(out / f"{case}-timeline.csv", row, ms)
+                    except (StopIteration, ValueError, OSError) as err:
+                        failed.append(case + "-timeline")
+                        print(f"Trace rejected for {case}: {err}")
+                if timelines:
+                    save(out / "overlap.csv", [v["stats"] for v in timelines.values()])
+            report(out, means, timelines, failed)
     print("Results:", out)
     if failed:
         raise SystemExit("Incomplete experiments: " + ", ".join(failed))

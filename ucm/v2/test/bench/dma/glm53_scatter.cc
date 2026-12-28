@@ -34,6 +34,25 @@ struct Sample {
     uint64_t h2dCalls, scatterCalls;
 };
 
+// Keep values in sync with the Python launcher.
+enum class Mode { Bounce = 0, Pipeline, PackedH2D, ResidentScatter, DirectH2D };
+struct Span {
+    uint64_t cpuStartNs{}, cpuEndNs{}, deviceStartUs{}, deviceEndUs{};
+};
+struct Trace {
+    Span h2d, scatter;
+};
+struct Markers {
+    aclrtEvent first{}, last{};
+    Span* span{};
+
+    void Setup(Span& target);
+
+    void Begin(aclrtStream stream);
+    void End(aclrtStream stream);
+    void Read();
+};
+
 void Check(aclError code, const char* op)
 {
     if (code != ACL_SUCCESS) {
@@ -41,6 +60,33 @@ void Check(aclError code, const char* op)
     }
 }
 #define ACL_CHECK(expr) Check((expr), #expr)
+
+void Markers::Setup(Span& target)
+{
+    span = &target;
+    ACL_CHECK(aclrtCreateEventExWithFlag(&first, ACL_EVENT_TIME_LINE));
+    ACL_CHECK(aclrtCreateEventExWithFlag(&last, ACL_EVENT_TIME_LINE));
+}
+uint64_t WallNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch())
+        .count();
+}
+void Markers::Begin(aclrtStream stream)
+{
+    ACL_CHECK(aclrtRecordEvent(first, stream));
+    span->cpuStartNs = WallNs();
+}
+void Markers::End(aclrtStream stream)
+{
+    span->cpuEndNs = WallNs();
+    ACL_CHECK(aclrtRecordEvent(last, stream));
+}
+void Markers::Read()
+{
+    ACL_CHECK(aclrtEventGetTimestamp(first, &span->deviceStartUs));
+    ACL_CHECK(aclrtEventGetTimestamp(last, &span->deviceEndUs));
+}
 
 double Ms(Clock::time_point start, Clock::time_point end)
 {
@@ -73,10 +119,11 @@ struct alignas(64) Worker {
 
 class Benchmark {
 public:
-    Benchmark(int blocks, int threads, bool pipeline, Launch launch)
+    Benchmark(int blocks, int threads, Mode mode, Launch launch)
         : blocks_(blocks),
           threads_(threads),
-          pipe_(pipeline),
+          mode_(mode),
+          pipe_(mode == Mode::Pipeline),
           launch_(launch),
           events_(blocks),
           plan_(blocks * kIO)
@@ -100,6 +147,10 @@ public:
         for (auto& p : events_) {
             if (p.ready) { aclrtDestroyEvent(p.ready); }
             if (p.done) { aclrtDestroyEvent(p.done); }
+        }
+        for (auto& m : markers_) {
+            if (m.first) { aclrtDestroyEvent(m.first); }
+            if (m.last) { aclrtDestroyEvent(m.last); }
         }
         for (auto& l : lanes_) {
             if (l.copy && (pipe_ || !launch_)) { aclrtDestroyStream(l.copy); }
@@ -137,7 +188,8 @@ public:
             } else {
                 lane.copy = lane.scatter;
             }
-            for (int j = 0; j < (pipe_ ? 2 : 1); ++j) {
+            if (H2DOnly()) { continue; }
+            for (int j = 0; j < (DoubleBuffer() ? 2 : 1); ++j) {
                 ACL_CHECK(aclrtMalloc(&lane.slot[j], kPayload, ACL_MEM_MALLOC_HUGE_FIRST));
             }
         }
@@ -147,9 +199,10 @@ public:
         }
         for (int b = 0; b < blocks_; ++b) {
             size_t offset = 0;
+            const auto source = H2DOnly() ? static_cast<Byte*>(host_) + b * kStride : Slot(b);
             for (int i = 0; i < kIO; ++i) {
                 plan_[b * kIO + i] = {
-                    reinterpret_cast<uint64_t>(Slot(b)) + offset,
+                    reinterpret_cast<uint64_t>(source) + offset,
                     reinterpret_cast<uint64_t>(output_) + offset * blocks_ + size_t(b) * sizes_[i]};
                 offset += sizes_[i];
             }
@@ -176,12 +229,31 @@ public:
             std::memcpy(data + pos, &v, sizeof(v));
         }
         ACL_CHECK(aclrtMemset(output_, blocks_ * kPayload, 0xa5, blocks_ * kPayload));
+        if (mode_ == Mode::ResidentScatter) {
+            // Preload both staging slots per lane. Repeat these sources, never destinations.
+            for (int b = 0; b < std::min(blocks_, 2 * kLanes); ++b) {
+                ACL_CHECK(aclrtMemcpy(Slot(b), kPayload, data + b * kStride, kPayload,
+                                      ACL_MEMCPY_HOST_TO_DEVICE));
+            }
+        }
     }
 
     void Verify()
     {
         // Independently reconstruct [io][block] in bounded host windows.
         std::vector<Byte> readback(8 << 20);
+        if (mode_ == Mode::PackedH2D) {
+            for (int b = 0; b < blocks_; ++b) {
+                auto* src = static_cast<Byte*>(output_) + b * kPayload;
+                ACL_CHECK(aclrtMemcpy(readback.data(), readback.size(), src, kPayload,
+                                      ACL_MEMCPY_DEVICE_TO_HOST));
+                if (std::memcmp(static_cast<Byte*>(host_) + b * kStride, readback.data(),
+                                kPayload)) {
+                    throw std::runtime_error("packed H2D mismatch at block " + std::to_string(b));
+                }
+            }
+            return;
+        }
         size_t offset = 0;
         for (int i = 0; i < kIO; ++i) {
             size_t n = sizes_[i];
@@ -192,7 +264,9 @@ public:
                 ACL_CHECK(aclrtMemcpy(readback.data(), readback.size(), src, n * count,
                                       ACL_MEMCPY_DEVICE_TO_HOST));
                 for (int j = 0; j < count; ++j) {
-                    auto* expected = static_cast<Byte*>(host_) + (first + j) * kStride + offset;
+                    const int source =
+                        mode_ == Mode::ResidentScatter ? (first + j) % (2 * kLanes) : first + j;
+                    auto* expected = static_cast<Byte*>(host_) + source * kStride + offset;
                     if (std::memcmp(expected, readback.data() + j * n, n)) {
                         throw std::runtime_error("mismatch block=" + std::to_string(first + j) +
                                                  " tensor=" + std::to_string(i));
@@ -242,8 +316,55 @@ public:
         return s;
     }
 
+    double TraceRound(Trace* spans)
+    {
+        // No profiling events on the throughput path. Each marker pair is on the
+        // same stream, inside the dependency edges and outside the CPU interval.
+        markers_.resize(2 * blocks_);
+        for (int b = 0; b < blocks_; ++b) {
+            markers_[2 * b].Setup(spans[b].h2d);
+            markers_[2 * b + 1].Setup(spans[b].scatter);
+        }
+        const auto sample = Round(false);
+        for (auto& lane : lanes_) {
+            ACL_CHECK(aclrtSynchronizeStream(lane.copy));
+            ACL_CHECK(aclrtSynchronizeStream(lane.scatter));
+        }
+        for (auto& m : markers_) { m.Read(); }
+        Verify();
+        return sample.elapsedMs;
+    }
+
 private:
-    void* Slot(int b) const { return lanes_[b % kLanes].slot[pipe_ ? ((b / kLanes) % 2) : 0]; }
+    bool H2DOnly() const { return mode_ == Mode::PackedH2D || mode_ == Mode::DirectH2D; }
+    bool DoubleBuffer() const { return pipe_ || mode_ == Mode::ResidentScatter; }
+    void* Slot(int b) const
+    {
+        return lanes_[b % kLanes].slot[DoubleBuffer() ? ((b / kLanes) % 2) : 0];
+    }
+
+    void Direct(int b, Worker& w, bool profile)
+    {
+        auto stream = lanes_[b % kLanes].copy;
+        const double cpu = profile ? CpuMs() : 0;
+        if (mode_ == Mode::PackedH2D) {
+            auto* dst = static_cast<Byte*>(output_) + b * kPayload;
+            auto* src = static_cast<Byte*>(host_) + b * kStride;
+            ACL_CHECK(
+                aclrtMemcpyAsync(dst, kPayload, src, kPayload, ACL_MEMCPY_HOST_TO_DEVICE, stream));
+            ++w.copies;
+        } else {
+            for (int i = 0; i < kIO; ++i) {
+                const auto& io = plan_[b * kIO + i];
+                ACL_CHECK(aclrtMemcpyAsync(reinterpret_cast<void*>(io.dst), sizes_[i],
+                                           reinterpret_cast<const void*>(io.src), sizes_[i],
+                                           ACL_MEMCPY_HOST_TO_DEVICE, stream));
+            }
+            w.copies += kIO;
+        }
+        if (profile) { w.h2d += CpuMs() - cpu; }
+        ACL_CHECK(aclrtRecordEvent(events_[b].done, stream));
+    }
 
     void Stage(int b, Worker& w, bool profile)
     {
@@ -252,11 +373,13 @@ private:
             ACL_CHECK(aclrtStreamWaitEvent(stream, events_[b - 2 * kLanes].done));
         }
         auto* src = static_cast<Byte*>(host_) + b * kStride;
+        if (!markers_.empty()) { markers_[2 * b].Begin(stream); }
         const double cpu = profile ? CpuMs() : 0;
         ACL_CHECK(
             aclrtMemcpyAsync(Slot(b), kPayload, src, kPayload, ACL_MEMCPY_HOST_TO_DEVICE, stream));
         if (profile) { w.h2d += CpuMs() - cpu; }
         ++w.copies;
+        if (!markers_.empty()) { markers_[2 * b].End(stream); }
         if (pipe_) { ACL_CHECK(aclrtRecordEvent(events_[b].ready, stream)); }
     }
 
@@ -264,6 +387,7 @@ private:
     {
         auto stream = lanes_[b % kLanes].scatter;
         if (pipe_) { ACL_CHECK(aclrtStreamWaitEvent(stream, events_[b].ready)); }
+        if (!markers_.empty()) { markers_[2 * b + 1].Begin(stream); }
         const auto wall = profile ? Clock::now() : Clock::time_point{};
         const double cpu = profile ? CpuMs() : 0;
         if (launch_) {
@@ -282,6 +406,7 @@ private:
             w.scatter += CpuMs() - cpu;
             w.scatterWall += Ms(wall, Clock::now());
         }
+        if (!markers_.empty()) { markers_[2 * b + 1].End(stream); }
         ACL_CHECK(aclrtRecordEvent(events_[b].done, stream));
     }
 
@@ -296,8 +421,12 @@ private:
                 for (int b = id; b < kLanes; b += threads_) { Stage(b, w, profile); }
             }
             for (int b = id; b < blocks_; b += threads_) {
+                if (H2DOnly()) {
+                    Direct(b, w, profile);
+                    continue;
+                }
                 const int next = pipe_ ? b + kLanes : b;
-                if (next < blocks_) { Stage(next, w, profile); }
+                if (mode_ != Mode::ResidentScatter && next < blocks_) { Stage(next, w, profile); }
                 Scatter(b, w, profile);
             }
             if (profile) { w.cpu = CpuMs() - cpu; }
@@ -329,12 +458,14 @@ private:
     }
 
     int blocks_, threads_;
+    Mode mode_;
     bool pipe_;
     Launch launch_;
     std::array<int32_t, kIO> sizes_{};
     std::array<Lane, kLanes> lanes_{};
     std::array<Worker, kLanes> workers_{};
     std::vector<EventPair> events_;
+    std::vector<Markers> markers_;
     std::vector<Transfer> plan_;
     void *host_{}, *output_{};
     aclrtContext context_{};
@@ -347,13 +478,16 @@ private:
 }  // namespace
 
 // Exactly one experiment per subprocess. Torch owns ACL initialization for Triton.
-extern "C" int RunScatter(int device, int blocks, int threads, int pipeline, int warmup, int rounds,
+extern "C" int RunScatter(int device, int blocks, int threads, int mode, int warmup, int rounds,
                           const int32_t* sizes, aclrtStream* streams, Prepare prepare,
-                          Launch launch, Sample* samples)
+                          Launch launch, Sample* samples, Trace* trace, double* traceMs)
 {
     try {
         if (blocks < 4 || blocks > 512 || blocks % kLanes || threads < 1 || kLanes % threads ||
-            warmup < 0 || rounds < 1 || (launch && (threads != 1 || !prepare || !streams))) {
+            warmup < 0 || rounds < 1 || mode < 0 || mode > 4 ||
+            (trace && (mode != int(Mode::Pipeline) || !traceMs)) ||
+            (launch && (threads != 1 || !prepare || !streams || mode == int(Mode::PackedH2D) ||
+                        mode == int(Mode::DirectH2D)))) {
             throw std::invalid_argument("invalid scatter configuration");
         }
         if (!launch) {
@@ -361,9 +495,9 @@ extern "C" int RunScatter(int device, int blocks, int threads, int pipeline, int
             ACL_CHECK(aclrtSetDevice(device));
         }
         {
-            Benchmark bench(blocks, threads, pipeline, launch);
+            Benchmark bench(blocks, threads, static_cast<Mode>(mode), launch);
             bench.Setup(sizes, streams, prepare);
-            for (int profile = 0; profile <= 1; ++profile) {
+            for (int profile = 0; !trace && profile <= 1; ++profile) {
                 bench.Seed(1 + 2 * profile);
                 bench.Round(false);  // also compiles Triton before timing
                 bench.Verify();
@@ -374,6 +508,14 @@ extern "C" int RunScatter(int device, int blocks, int threads, int pipeline, int
                     samples[profile * rounds + i] = bench.Round(profile);
                 }
                 bench.Verify();
+            }
+            if (trace) {
+                // Profiling runs in a separate process so any timing API or
+                // device event limit cannot invalidate the bandwidth samples.
+                bench.Seed(1);
+                for (int i = 0; i <= warmup; ++i) { bench.Round(false); }
+                bench.Seed(5);
+                *traceMs = bench.TraceRound(trace);
             }
         }
         if (!launch) {
