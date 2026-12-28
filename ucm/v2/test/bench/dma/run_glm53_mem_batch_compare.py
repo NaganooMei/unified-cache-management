@@ -1,0 +1,652 @@
+"""GLM-5.3 whole-block H2D comparison: host memory modes x BatchV2 granularities.
+
+Source CANN set_env.sh, then run:
+  python3 -u ucm/v2/test/bench/dma/run_glm53_mem_batch_compare.py --device 0
+"""
+
+import argparse
+import ctypes as ct
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+from run_glm53_scatter import HERE, Launch, Prepare, build, save
+from run_glm53_standard import triton_callbacks
+
+PAYLOAD_PER_BLOCK = 6904320
+IOS_PER_BLOCK = 120
+
+SCHEMES = {
+    1: ("native-4s", "原生逐 Tensor H2D (4s)", 4),
+    2: ("packed-h2d-4s", "纯大块 H2D (4s)", 4),
+    3: ("triton-4s", "IO 聚合 + Triton Scatter (4s)", 4),
+    4: ("batch-1blk-4s", "Batch 每 1 Block 一批 (4s)", 4),
+    5: ("batch-128blk-4s", "Batch 每 128 Block 一批 (4s)", 4),
+    6: ("batch-1blk-1s", "Batch 每 1 Block 一批 (1s)", 1),
+    7: ("batch-512blk-1s", "Batch 全部 512 Block 一批 (1s)", 1),
+}
+
+MEM_MODES = {
+    "mallochost": (0, "MallocHost"),
+    "registerv2": (1, "RegisterV2(PINNED)"),
+    "registerv2_mapped": (2, "RegisterV2(PINNED+MAPPED)"),
+}
+MEM_ORDER = ("mallochost", "registerv2", "registerv2_mapped")
+
+
+class Sample(ct.Structure):
+    _fields_ = [
+        ("wall_ms", ct.c_double),
+        ("submit_ms", ct.c_double),
+        ("wait_ms", ct.c_double),
+        ("cpu_ms", ct.c_double),
+        ("bytes", ct.c_uint64),
+        ("ios", ct.c_uint64),
+        ("h2d_calls", ct.c_uint64),
+        ("kernel_calls", ct.c_uint64),
+        ("dst_upload_calls", ct.c_uint64),
+        ("stream_sync_calls", ct.c_uint64),
+        ("submit_cpu", ct.c_int32),
+        ("reserved", ct.c_int32),
+    ]
+
+
+def expected_counts(scheme_id, blocks):
+    _, _, streams = SCHEMES[scheme_id]
+    if scheme_id == 1:
+        h2d_calls = blocks * IOS_PER_BLOCK
+    elif scheme_id in (2, 3, 4, 6):
+        h2d_calls = blocks
+    elif scheme_id == 5:
+        h2d_calls = streams
+    elif scheme_id == 7:
+        h2d_calls = 1
+    else:
+        raise ValueError(f"Unknown scheme {scheme_id}")
+    return dict(
+        bytes=PAYLOAD_PER_BLOCK * blocks,
+        ios=IOS_PER_BLOCK * blocks,
+        h2d_calls=h2d_calls,
+        kernel_calls=blocks if scheme_id == 3 else 0,
+        dst_upload_calls=4 if scheme_id == 3 else 0,
+        stream_sync_calls=streams,
+    )
+
+
+def parse_cpulist(spec):
+    cpus = []
+    for part in spec.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.extend(range(int(lo), int(hi) + 1))
+        else:
+            cpus.append(int(part))
+    return sorted(set(cpus))
+
+
+def read_proc_stat_usage():
+    usage = {}
+    stat_path = Path("/proc/stat")
+    if not stat_path.is_file():
+        return usage
+    for line in stat_path.read_text(errors="replace").splitlines():
+        m = re.match(r"^cpu(\d+)\s+(.+)$", line)
+        if not m:
+            continue
+        cpu_id = int(m.group(1))
+        vals = [int(x) for x in m.group(2).split()]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        usage[cpu_id] = (idle, total)
+    return usage
+
+
+def select_idle_physical_cpu(numa_node):
+    node_cpulist = Path(f"/sys/devices/system/node/node{numa_node}/cpulist")
+    if node_cpulist.is_file():
+        candidates = parse_cpulist(node_cpulist.read_text())
+    else:
+        candidates = []
+    if hasattr(os, "sched_getaffinity"):
+        allowed = sorted(os.sched_getaffinity(0))
+        if candidates:
+            candidates = [c for c in candidates if c in allowed]
+        else:
+            candidates = allowed
+    if not candidates:
+        return None, []
+
+    # Prefer the primary logical CPU of each physical core (skip SMT siblings).
+    seen_cores = set()
+    physical_reps = []
+    for cpu in candidates:
+        sib_path = Path(
+            f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        )
+        if sib_path.is_file():
+            sibs = tuple(parse_cpulist(sib_path.read_text()))
+            if sibs in seen_cores:
+                continue
+            seen_cores.add(sibs)
+            physical_reps.append(cpu)
+        else:
+            physical_reps.append(cpu)
+    pool = physical_reps or candidates
+
+    t0 = read_proc_stat_usage()
+    if t0:
+        time.sleep(0.2)
+        t1 = read_proc_stat_usage()
+        scored = []
+        for cpu in pool:
+            if cpu in t0 and cpu in t1:
+                d_idle = t1[cpu][0] - t0[cpu][0]
+                d_total = t1[cpu][1] - t0[cpu][1]
+                busy = 0.0 if d_total <= 0 else 1.0 - (d_idle / d_total)
+                scored.append((busy, cpu))
+        if scored:
+            scored.sort()
+            return scored[0][1], candidates
+    return pool[0], candidates
+
+
+def pin_current_process(cpu_id):
+    if cpu_id is not None and hasattr(os, "sched_setaffinity"):
+        os.sched_setaffinity(0, {cpu_id})
+
+
+def run_child(args):
+    pin_current_process(args.cpu)
+    scheme_id = args.scheme
+    mem_key = args.mem_mode
+    mem_id, _ = MEM_MODES[mem_key]
+    scheme_slug, _, streams = SCHEMES[scheme_id]
+
+    callbacks = (None, Prepare(), Launch())
+    if scheme_id == 3:
+        callbacks = triton_callbacks(args.device, args.blocks)
+
+    run = ct.CDLL(str(args.lib)).RunCompare
+    run.argtypes = [ct.c_int] * 7 + [
+        ct.POINTER(ct.c_void_p),
+        Prepare,
+        Launch,
+        ct.POINTER(Sample),
+    ]
+    run.restype = ct.c_int
+    samples = (Sample * args.rounds)()
+    rc = run(
+        args.device,
+        scheme_id,
+        mem_id,
+        args.blocks,
+        args.warmup,
+        args.rounds,
+        args.repeat,
+        *callbacks,
+        samples,
+    )
+    if rc:
+        raise RuntimeError(f"{scheme_slug}/{mem_key} failed rc={rc}")
+
+    counts = expected_counts(scheme_id, args.blocks)
+    rows = []
+    for idx, sample in enumerate(samples):
+        row = dict(
+            scheme_id=scheme_id,
+            scheme=scheme_slug,
+            mem_mode=mem_key,
+            repeat=args.repeat,
+            round=idx + 1,
+            blocks=args.blocks,
+            streams=streams,
+            wall_ms=sample.wall_ms,
+            submit_ms=sample.submit_ms,
+            wait_ms=sample.wait_ms,
+            cpu_ms=sample.cpu_ms,
+            GBps=sample.bytes / 1e6 / sample.wall_ms,
+            bytes=sample.bytes,
+            ios=sample.ios,
+            h2d_calls=sample.h2d_calls,
+            kernel_calls=sample.kernel_calls,
+            dst_upload_calls=sample.dst_upload_calls,
+            stream_sync_calls=sample.stream_sync_calls,
+            submit_cpu=sample.submit_cpu,
+            verified=1,
+        )
+        for k, v in counts.items():
+            if row[k] != v:
+                raise ValueError(f"round {idx+1} {k}={row[k]}, expected {v}")
+        if not (
+            row["wall_ms"] > 0
+            and 0 <= row["submit_ms"] <= row["wall_ms"]
+            and 0 <= row["wait_ms"] <= row["wall_ms"]
+        ):
+            raise ValueError(
+                f"invalid timing round {idx+1}: wall={row['wall_ms']} "
+                f"submit={row['submit_ms']} wait={row['wait_ms']}"
+            )
+        rows.append(row)
+    print("verification passed")
+    print("samples=" + json.dumps(rows))
+
+
+def parse_numa_summary(log_text):
+    info = {"host_base": "", "submit_cpu": "", "numa_maps": []}
+    for line in log_text.splitlines():
+        if line.startswith("host_mem="):
+            m_base = re.search(r"host_base=(\S+)", line)
+            m_cpu = re.search(r"submit_cpu=(-?\d+)", line)
+            if m_base:
+                info["host_base"] = m_base.group(1)
+            if m_cpu:
+                info["submit_cpu"] = m_cpu.group(1)
+        elif line.startswith("numa_maps="):
+            info["numa_maps"].append(line[len("numa_maps=") :])
+    return info
+
+
+def summarize_repeat(rows, numa_info):
+    r0 = rows[0]
+    mean_wall = statistics.mean(r["wall_ms"] for r in rows)
+    return dict(
+        scheme_id=r0["scheme_id"],
+        scheme=r0["scheme"],
+        mem_mode=r0["mem_mode"],
+        repeat=r0["repeat"],
+        blocks=r0["blocks"],
+        streams=r0["streams"],
+        bytes=r0["bytes"],
+        ios=r0["ios"],
+        h2d_calls=r0["h2d_calls"],
+        kernel_calls=r0["kernel_calls"],
+        dst_upload_calls=r0["dst_upload_calls"],
+        stream_sync_calls=r0["stream_sync_calls"],
+        GBps=r0["bytes"] / 1e6 / mean_wall,
+        wall_mean_ms=mean_wall,
+        wall_p50_ms=statistics.median(r["wall_ms"] for r in rows),
+        submit_p50_ms=statistics.median(r["submit_ms"] for r in rows),
+        wait_p50_ms=statistics.median(r["wait_ms"] for r in rows),
+        cpu_p50_ms=statistics.median(r["cpu_ms"] for r in rows),
+        submit_cpu=r0["submit_cpu"],
+        verified=1,
+        numa_maps="; ".join(numa_info["numa_maps"]),
+    )
+
+
+def pct_delta(new_val, old_val):
+    if not old_val:
+        return "N/A"
+    return f"{100.0 * (new_val / old_val - 1.0):+.2f}%"
+
+
+def write_report(out, means, failed, args, selected_cpu, numa_records):
+    has_mapped = "registerv2_mapped" in args.mem_modes
+    lines = [
+        "# GLM-5.3 整存取 H2D：Host 内存形态与 Batch 粒度对照报告",
+        "",
+        f"- **设备**：Device {args.device}，NUMA Node {args.numa_node}，提交线程固定物理核 CPU `{selected_cpu}`",
+        f"- **负载**：整存取 {args.blocks} blocks × {IOS_PER_BLOCK} 有效 IO = {args.blocks * IOS_PER_BLOCK:,} IO，"
+        f"每轮有效数据 {args.blocks * PAYLOAD_PER_BLOCK:,} B（{args.blocks * PAYLOAD_PER_BLOCK / 1e9:.3f} GB）",
+        f"- **测试口径**：仅 `aclrtSynchronizeStream`（无逐 block Event、无高频打点），"
+        f"Warmup {args.warmup} 轮 / 正式 {args.rounds} 轮 / 独立重复 {args.repeats} 次，全量逐字节校验",
+        f"- **Host 内存形态**：`{', '.join(args.mem_modes)}`（均与 StoreV2/V1 对齐，不额外开启 HugePage）",
+        "",
+        "## 一、核心对照表（同一方案不同 Host 内存形态）",
+        "",
+        f"带宽按有效字节数除以每轮平均墙钟时间计算（取 {args.repeats} 次独立重复均值）；提交与等待时间为 P50（ms）。",
+        "",
+    ]
+
+    if has_mapped:
+        lines.extend(
+            [
+                "| 方案 | MallocHost GB/s | RegisterV2 GB/s | RegV2+Mapped GB/s | RegV2 vs Malloc | Mapped vs RegV2 | 提交耗时 (M / P / M+P) ms | 等待耗时 (M / P / M+P) ms |",
+                "|---|---:|---:|---:|---:|---:|---|---|",
+            ]
+        )
+        for sid in sorted(args.schemes):
+            _, label, _ = SCHEMES[sid]
+            m = means.get((sid, "mallochost"))
+            p = means.get((sid, "registerv2"))
+            pm = means.get((sid, "registerv2_mapped"))
+            if not (m or p or pm):
+                continue
+            f_gb = lambda r, mk: f"{r['GBps']:.2f}" if r else ("—" if mk not in args.mem_modes else "FAIL")
+            f_sub = lambda r: f"{r['submit_p50_ms']:.2f}" if r else "—"
+            f_wt = lambda r: f"{r['wait_p50_ms']:.2f}" if r else "—"
+            d_pm = pct_delta(p["GBps"], m["GBps"]) if (p and m) else "—"
+            d_mp = pct_delta(pm["GBps"], p["GBps"]) if (pm and p) else "—"
+            lines.append(
+                f"| {sid}. {label} | {f_gb(m, 'mallochost')} | {f_gb(p, 'registerv2')} | {f_gb(pm, 'registerv2_mapped')} | {d_pm} | {d_mp} | "
+                f"{f_sub(m)} / {f_sub(p)} / {f_sub(pm)} | {f_wt(m)} / {f_wt(p)} / {f_wt(pm)} |"
+            )
+    else:
+        lines.extend(
+            [
+                "| 方案 | MallocHost GB/s | RegisterV2 GB/s | 性能变化 | 两者提交耗时 | 两者等待耗时 |",
+                "|---|---:|---:|---:|---|---|",
+            ]
+        )
+        for sid in sorted(args.schemes):
+            _, label, _ = SCHEMES[sid]
+            m = means.get((sid, "mallochost"))
+            p = means.get((sid, "registerv2"))
+            if not (m or p):
+                continue
+            f_gb = lambda r, mk: f"{r['GBps']:.2f}" if r else ("—" if mk not in args.mem_modes else "FAIL")
+            f_sub = lambda r: f"{r['submit_p50_ms']:.2f} ms" if r else "—"
+            f_wt = lambda r: f"{r['wait_p50_ms']:.2f} ms" if r else "—"
+            delta = pct_delta(p["GBps"], m["GBps"]) if (p and m) else "—"
+            lines.append(
+                f"| {sid}. {label} | {f_gb(m, 'mallochost')} | {f_gb(p, 'registerv2')} | {delta} | "
+                f"{f_sub(m)} / {f_sub(p)} | {f_wt(m)} / {f_wt(p)} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            f"## 二、全部配置明细（{args.repeats} 次独立重复均值）",
+            "",
+            "| 编号 | 方案 | 内存形态 | Streams | H2D 调用 | 带宽 GB/s | Wall P50 (ms) | Submit P50 (ms) | Wait P50 (ms) | CPU P50 (ms) |",
+            "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for sid in sorted(args.schemes):
+        _, label, _ = SCHEMES[sid]
+        for mk in args.mem_modes:
+            r = means.get((sid, mk))
+            if not r:
+                continue
+            _, mlabel = MEM_MODES[mk]
+            lines.append(
+                f"| {sid} | {label} | {mlabel} | {r['streams']:.0f} | {r['h2d_calls']:.0f} | "
+                f"{r['GBps']:.2f} | {r['wall_p50_ms']:.3f} | {r['submit_p50_ms']:.3f} | "
+                f"{r['wait_p50_ms']:.3f} | {r['cpu_p50_ms']:.3f} |"
+            )
+
+    # Batch granularity comparison: single-stream (6 vs 7) and 4-stream (4 vs 5)
+    lines.extend(
+        [
+            "",
+            "## 三、Batch 聚合粒度对比",
+            "",
+            "### 3.1 单流：每 1 Block 一批（512×120）vs 全部 512 Block 一批（1×61440）",
+            "",
+            "| 内存形态 | 1-Block (GB/s / Wall / Submit / Wait) | 512-Block (GB/s / Wall / Submit / Wait) | 带宽变化 |",
+            "|---|---|---|---|",
+        ]
+    )
+    for mk in args.mem_modes:
+        _, mlabel = MEM_MODES[mk]
+        a = means.get((6, mk))
+        b = means.get((7, mk))
+        if not (a or b):
+            continue
+        fmt = lambda r: (
+            f"{r['GBps']:.2f} GB/s / {r['wall_p50_ms']:.2f} / {r['submit_p50_ms']:.2f} / {r['wait_p50_ms']:.2f} ms"
+            if r
+            else "FAIL"
+        )
+        d = pct_delta(b["GBps"], a["GBps"]) if (a and b) else "—"
+        lines.append(f"| {mlabel} | {fmt(a)} | {fmt(b)} | {d} |")
+
+    lines.extend(
+        [
+            "",
+            "### 3.2 四流：每 1 Block 一批（512×120）vs 每 128 Block 一批（4×15360）",
+            "",
+            "| 内存形态 | 1-Block (GB/s / Wall / Submit / Wait) | 128-Block (GB/s / Wall / Submit / Wait) | 带宽变化 |",
+            "|---|---|---|---|",
+        ]
+    )
+    for mk in args.mem_modes:
+        _, mlabel = MEM_MODES[mk]
+        a = means.get((4, mk))
+        b = means.get((5, mk))
+        if not (a or b):
+            continue
+        fmt = lambda r: (
+            f"{r['GBps']:.2f} GB/s / {r['wall_p50_ms']:.2f} / {r['submit_p50_ms']:.2f} / {r['wait_p50_ms']:.2f} ms"
+            if r
+            else "FAIL"
+        )
+        d = pct_delta(b["GBps"], a["GBps"]) if (a and b) else "—"
+        lines.append(f"| {mlabel} | {fmt(a)} | {fmt(b)} | {d} |")
+
+    lines.extend(
+        [
+            "",
+            "## 四、NUMA 绑定与主数据区物理页分布核验",
+            "",
+            "| 配置 | 实际提交核 | `/proc/<pid>/numa_maps` 摘要 |",
+            "|---|---:|---|",
+        ]
+    )
+    for label, cpu_val, nmaps in numa_records:
+        summary = "; ".join(nmaps) if nmaps else "未采集到"
+        lines.append(f"| `{label}` | {cpu_val} | `{summary}` |")
+
+    if failed:
+        lines.extend(["", "## 五、未完成或失败的实验", "", *[f"- {v}" for v in failed]])
+
+    (out / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--device", type=int, default=0)
+    p.add_argument("--numa-node", type=int, default=3, help="Target NUMA node (default: 3 for A5 device 0)")
+    p.add_argument("--cpu", type=int, default=None, help="Explicit submitter CPU core; auto-selects idlest physical core on --numa-node if omitted")
+    p.add_argument("--no-numa-bind", action="store_true", help="Disable numactl/affinity binding (for local mock testing only)")
+    p.add_argument("--blocks", type=int, default=512)
+    p.add_argument("--warmup", type=int, default=5)
+    p.add_argument("--rounds", type=int, default=20)
+    p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--schemes", type=int, nargs="+", choices=SCHEMES, default=list(SCHEMES))
+    p.add_argument("--mem-modes", nargs="+", choices=MEM_ORDER, default=list(MEM_ORDER))
+    p.add_argument("--scheme", type=int, choices=SCHEMES, help=argparse.SUPPRESS)
+    p.add_argument("--mem-mode", choices=MEM_ORDER, help=argparse.SUPPRESS)
+    p.add_argument("--repeat", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--lib", type=Path, help=argparse.SUPPRESS)
+    args = p.parse_args()
+
+    if (
+        args.device < 0
+        or args.warmup < 0
+        or min(args.rounds, args.repeats) < 1
+        or not 4 <= args.blocks <= 512
+        or args.blocks % 4
+        or len(set(args.schemes)) != len(args.schemes)
+        or len(set(args.mem_modes)) != len(args.mem_modes)
+    ):
+        p.error("Invalid arguments: blocks must be 4..512 divisible by 4, unique schemes/mem-modes.")
+
+    if args.scheme is not None:
+        return run_child(args)
+
+    selected_cpu = args.cpu
+    node_cpus = []
+    if not args.no_numa_bind:
+        if selected_cpu is None:
+            selected_cpu, node_cpus = select_idle_physical_cpu(args.numa_node)
+        else:
+            _, node_cpus = select_idle_physical_cpu(args.numa_node)
+
+    out = Path(tempfile.mkdtemp(prefix="glm53-mem-batch-", dir=Path.cwd())).resolve()
+    print(f"Results: {out}", flush=True)
+    print(
+        f"NUMA node={args.numa_node}, selected submitter CPU={selected_cpu}, "
+        f"no_numa_bind={args.no_numa_bind}",
+        flush=True,
+    )
+
+    with (out / "environment.log").open("w", encoding="utf-8") as f:
+        print("python:", sys.version, file=f)
+        print("args:", vars(args), file=f)
+        print(f"selected_cpu: {selected_cpu}", file=f)
+        print(f"numa_node_cpus: {node_cpus}", file=f)
+        for cmd in (
+            ["git", "-C", str(HERE), "rev-parse", "HEAD"],
+            ["lscpu"],
+            ["numactl", "-H"],
+            ["numactl", "-s"],
+            ["npu-smi", "info", "-t", "topo"],
+            ["npu-smi", "info"],
+        ):
+            if shutil.which(cmd[0]):
+                print(f"\n=== {' '.join(cmd)} ===", file=f, flush=True)
+                subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT)
+        status_file = Path("/proc/self/status")
+        if status_file.is_file():
+            print("\n=== /proc/self/status (affinity) ===", file=f)
+            for line in status_file.read_text(errors="replace").splitlines():
+                if line.startswith(("Cpus_allowed", "Mems_allowed")):
+                    print(line, file=f)
+
+    if args.lib:
+        lib, cann = args.lib, None
+    else:
+        lib, cann = build(out, "glm53_mem_batch_compare")
+    env = dict(os.environ, TASK_QUEUE_ENABLE="0", PYTHONDONTWRITEBYTECODE="1")
+    if cann:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            filter(None, [str(cann / "lib64"), env.get("LD_LIBRARY_PATH")])
+        )
+
+    use_numactl = (not args.no_numa_bind) and shutil.which("numactl") is not None
+    rows, failed, numa_records = [], [], []
+    scheme_base = list(args.schemes)
+
+    for repeat in range(1, args.repeats + 1):
+        # Interleave schemes and rotate memory-mode order across repeats to cancel drift.
+        if repeat % 2 == 1:
+            shift = ((repeat - 1) // 2) % len(scheme_base)
+            scheme_order = scheme_base[shift:] + scheme_base[:shift]
+        else:
+            scheme_order = list(reversed(scheme_base))
+
+        for s_idx, sid in enumerate(scheme_order):
+            m_rot = (s_idx + repeat - 1) % len(args.mem_modes)
+            mem_order = args.mem_modes[m_rot:] + args.mem_modes[:m_rot]
+            for mk in mem_order:
+                slug, _, _ = SCHEMES[sid]
+                label = f"s{sid}-{slug}-{mk}-r{repeat}"
+                print(label, flush=True)
+                cmd = []
+                if use_numactl:
+                    cmd.extend(["numactl", f"--membind={args.numa_node}"])
+                    if selected_cpu is not None:
+                        cmd.append(f"--physcpubind={selected_cpu}")
+                cmd.extend(
+                    [
+                        sys.executable,
+                        "-u",
+                        str(Path(__file__).resolve()),
+                        "--lib",
+                        str(lib),
+                        "--scheme",
+                        str(sid),
+                        "--mem-mode",
+                        mk,
+                        "--repeat",
+                        str(repeat),
+                        "--device",
+                        str(args.device),
+                        "--blocks",
+                        str(args.blocks),
+                        "--rounds",
+                        str(args.rounds),
+                        "--warmup",
+                        str(args.warmup),
+                    ]
+                )
+                if selected_cpu is not None and not args.no_numa_bind:
+                    cmd.extend(["--cpu", str(selected_cpu)])
+
+                log_path = out / f"{label}.log"
+                with log_path.open("w", encoding="utf-8") as log_f:
+                    print("cmd:", " ".join(cmd), file=log_f, flush=True)
+                    rc = subprocess.run(
+                        cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT
+                    ).returncode
+                text = log_path.read_text(encoding="utf-8", errors="replace")
+                numa_info = parse_numa_summary(text)
+                if repeat == 1:
+                    numa_records.append(
+                        (f"s{sid}-{slug}-{mk}", numa_info["submit_cpu"], numa_info["numa_maps"])
+                    )
+                payload = [
+                    line[len("samples=") :]
+                    for line in text.splitlines()
+                    if line.startswith("samples=")
+                ]
+                if rc or len(payload) != 1 or "verification passed" not in text:
+                    err_lines = [
+                        ln.strip()
+                        for ln in text.splitlines()
+                        if "failed:" in ln or "Error:" in ln
+                    ]
+                    if not err_lines:
+                        err_lines = [
+                            ln.strip() for ln in text.splitlines()[-6:] if ln.strip()
+                        ]
+                    err_tail = " | ".join(err_lines[-4:])
+                    failed.append(f"{label}.log (exit {rc}): {err_tail}")
+                    print("FAILED", failed[-1], flush=True)
+                    continue
+                samples = json.loads(payload[0])
+                save(out / f"{label}.csv", samples)
+                summary_row = summarize_repeat(samples, numa_info)
+                rows.append(summary_row)
+                save(out / "summary.csv", rows)
+                print(
+                    f"  verified {summary_row['GBps']:.2f} GB/s | "
+                    f"wall={summary_row['wall_p50_ms']:.3f} ms "
+                    f"(submit={summary_row['submit_p50_ms']:.3f}, "
+                    f"wait={summary_row['wait_p50_ms']:.3f}, "
+                    f"cpu={summary_row['cpu_p50_ms']:.3f})",
+                    flush=True,
+                )
+
+    means = {}
+    for sid in sorted(args.schemes):
+        for mk in args.mem_modes:
+            group = [r for r in rows if r["scheme_id"] == sid and r["mem_mode"] == mk]
+            if len(group) != args.repeats:
+                continue
+            r0 = group[0]
+            means[(sid, mk)] = {
+                k: (
+                    v
+                    if k in ("scheme", "mem_mode", "numa_maps")
+                    else statistics.mean(r[k] for r in group)
+                )
+                for k, v in r0.items()
+                if k != "repeat"
+            }
+
+    if means:
+        save(out / "means.csv", list(means.values()))
+    with (out / "environment.log").open("a", encoding="utf-8") as f:
+        print("\n=== Per-configuration /proc/<pid>/numa_maps (repeat 1) ===", file=f)
+        for label, cpu_val, nmaps in numa_records:
+            print(f"{label} (cpu={cpu_val}): {' ; '.join(nmaps)}", file=f)
+
+    write_report(out, means, failed, args, selected_cpu, numa_records)
+    print("Results:", out, flush=True)
+    if failed:
+        raise SystemExit("Incomplete experiments:\n" + "\n".join(failed))
+
+
+if __name__ == "__main__":
+    main()
