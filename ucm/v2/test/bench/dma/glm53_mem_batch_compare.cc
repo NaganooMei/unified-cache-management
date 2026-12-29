@@ -2,7 +2,8 @@
 // Controlled GLM-5.3 whole-block H2D comparison across three host memory modes
 // (aclrtMallocHost, mmap + RegisterV2(PINNED), mmap + RegisterV2(PINNED|MAPPED))
 // and seven transfer schemes (native, packed H2D, Triton scatter, and four
-// BatchV2 granularities). See GLM53_MEM_BATCH_COMPARE.md.
+// BatchV2 granularities). The direct probe additionally shares one allocation
+// between native copies and mapped Host reads. See GLM53_DIRECT_H2D.md.
 #include <acl/acl_rt.h>
 #include <algorithm>
 #include <array>
@@ -21,6 +22,10 @@
 #include <time.h>
 #include <unordered_set>
 #include <vector>
+
+#ifdef GLM53_DIRECT_H2D
+extern "C" void LaunchHostDirect(void* stream, uint8_t* sources, uint8_t* targets, uint32_t count);
+#endif
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -47,12 +52,14 @@ enum Scheme {
     Batch128Blk4s = 5,
     Batch1Blk1s = 6,
     Batch512Blk1s = 7,
+    DirectPair4s = 8, // private to the standalone Ascend C probe
 };
 
 enum HostMemMode {
     MallocHost = 0,
     MmapRegisterPinned = 1,
     MmapRegisterPinnedMapped = 2,
+    MmapRegisterMapped = 3,
 };
 
 void Check(aclError rc, const char* op)
@@ -174,6 +181,7 @@ class CompareBench {
     void* output_{nullptr};
     uint64_t* hostTable_{nullptr};
     uint64_t deviceTable_{0};
+    void* directTables_{nullptr};
 
     void InitLayout()
     {
@@ -209,13 +217,13 @@ class CompareBench {
         return static_cast<Byte*>(output_) + static_cast<size_t>(id) * kPayload;
     }
 
-    void BuildDynamicAddresses()
+    void BuildDynamicAddresses(bool direct)
     {
         if (isPacked_) {
             for (int b = 0; b < blocks_; ++b) { nativeDst_[b] = PackedOutput(dstId_[b]); }
             return;
         }
-        if (isTriton_) {
+        if (isTriton_ || direct) {
             const int perLane = blocks_ / lanes_;
             for (int b = 0; b < blocks_; ++b) {
                 const size_t row = static_cast<size_t>(b % lanes_) * perLane + (b / lanes_);
@@ -252,9 +260,9 @@ class CompareBench {
         }
     }
 
-    void SubmitRound(Sample& s)
+    void SubmitRound(Sample& s, bool direct)
     {
-        BuildDynamicAddresses();
+        BuildDynamicAddresses(direct);
         if (isPacked_) {
             for (int b = 0; b < blocks_; ++b) {
                 aclrtStream stream = streams_[b % lanes_];
@@ -266,7 +274,7 @@ class CompareBench {
             }
             return;
         }
-        if (isTriton_) {
+        if (isTriton_ || direct) {
             const size_t perLaneEntries = static_cast<size_t>(blocks_ / lanes_) * kIO;
             const size_t perLaneBytes = perLaneEntries * sizeof(uint64_t);
             for (int j = 0; j < lanes_; ++j) {
@@ -276,6 +284,22 @@ class CompareBench {
                     streams_[j]));
                 ++s.dstUploadCalls;
             }
+#ifdef GLM53_DIRECT_H2D
+            if (direct) {
+                // The four uploads above carry destination addresses only.
+                // All payload reads use mapped Host aliases in the kernel.
+                for (int lane = 0; lane < lanes_; ++lane) {
+                    auto* src = static_cast<Byte*>(directTables_) + 2 * lane * perLaneBytes;
+                    auto* dst = reinterpret_cast<Byte*>(deviceTable_) + lane * perLaneBytes;
+                    LaunchHostDirect(streams_[lane], src, dst, perLaneEntries);
+                    ACL_CHECK(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
+                    ++s.kernelCalls;
+                    s.bytes += static_cast<size_t>(blocks_ / lanes_) * kPayload;
+                    s.ios += perLaneEntries;
+                }
+                return;
+            }
+#endif
             for (int b = 0; b < blocks_; ++b) {
                 const int lane = b % lanes_;
                 aclrtStream stream = streams_[lane];
@@ -362,7 +386,7 @@ public:
         InitLayout();
         if (isPacked_) {
             nativeDst_.resize(blocks_);
-        } else if (scheme_ == Native4s) {
+        } else if (scheme_ == Native4s || scheme_ == DirectPair4s) {
             nativeDst_.resize(static_cast<size_t>(blocks_) * kIO);
         } else if (isBatch_) {
             const size_t total = static_cast<size_t>(blocks_) * kIO;
@@ -381,11 +405,12 @@ public:
         for (int j = 0; j < lanes_; ++j) {
             if (stage_[j]) { aclrtFree(stage_[j]); }
         }
+        if (directTables_) { aclrtFree(directTables_); }
         if (output_) { aclrtFree(output_); }
+        if (registered_) { aclrtHostUnregister(host_); }
         if (memMode_ == MallocHost) {
             if (host_) { aclrtFreeHost(host_); }
         } else {
-            if (registered_) { aclrtHostUnregister(host_); }
             if (host_) { munmap(host_, hostBytes_); }
         }
         if (!isTriton_) {
@@ -401,7 +426,8 @@ public:
         std::shuffle(hostId_.begin(), hostId_.end(), std::mt19937(53));
 
         const size_t dataBytes = static_cast<size_t>(blocks_) * kStride;
-        const size_t tableBytes = isTriton_ ? sizeof(uint64_t) * kIO * blocks_ : 0;
+        const bool directPair = scheme_ == DirectPair4s;
+        const size_t tableBytes = (isTriton_ || directPair) ? sizeof(uint64_t) * kIO * blocks_ : 0;
         hostBytes_ = (dataBytes + tableBytes + 4095) & ~size_t(4095);
 
         if (memMode_ == MallocHost) {
@@ -416,13 +442,15 @@ public:
             if (region == MAP_FAILED) { throw std::runtime_error("mmap failed"); }
             host_ = static_cast<Byte*>(region);
             std::memset(host_, 0, hostBytes_);
-            const uint32_t regFlags =
-                memMode_ == MmapRegisterPinnedMapped
-                    ? static_cast<uint32_t>(ACL_HOST_REG_PINNED | ACL_HOST_REG_MAPPED)
-                    : static_cast<uint32_t>(ACL_HOST_REG_PINNED);
-            const char* regTag = memMode_ == MmapRegisterPinnedMapped
-                                     ? "mmap+RegisterV2(PINNED|MAPPED)"
-                                     : "mmap+RegisterV2(PINNED)";
+            uint32_t regFlags = ACL_HOST_REG_PINNED;
+            const char* regTag = "mmap+RegisterV2(PINNED)";
+            if (memMode_ == MmapRegisterPinnedMapped) {
+                regFlags |= ACL_HOST_REG_MAPPED;
+                regTag = "mmap+RegisterV2(PINNED|MAPPED)";
+            } else if (memMode_ == MmapRegisterMapped) {
+                regFlags = ACL_HOST_REG_MAPPED;
+                regTag = "mmap+RegisterV2(MAPPED)";
+            }
             ACL_CHECK(aclrtHostRegisterV2(host_, hostBytes_, regFlags));
             registered_ = true;
             ReportHostNumaMaps(host_, hostBytes_, regTag);
@@ -448,7 +476,30 @@ public:
             }
         }
 
-        if (isTriton_) {
+        if (directPair) {
+            void* alias = nullptr;
+            ACL_CHECK(aclrtHostGetDevicePointer(host_, &alias, 0));
+            if (!alias) { throw std::runtime_error("null Host mapping"); }
+            hostTable_ = reinterpret_cast<uint64_t*>(host_ + dataBytes);
+            // Match BuildDynamicAddresses: [lane][local block][tensor].
+            std::vector<uint64_t> sources;
+            sources.reserve(2 * static_cast<size_t>(blocks_) * kIO);
+            for (int lane = 0; lane < lanes_; ++lane) {
+                for (int b = lane; b < blocks_; b += lanes_) {
+                    const auto base = reinterpret_cast<uint64_t>(alias) +
+                                      static_cast<size_t>(hostId_[b]) * kStride;
+                    for (const auto& t : tensors_) {
+                        sources.push_back(base + t.packed);
+                        sources.push_back(t.bytes);
+                    }
+                }
+            }
+            // Two uint64_t per source (alias, bytes), then one per destination.
+            ACL_CHECK(aclrtMalloc(&directTables_, 3 * tableBytes, ACL_MEM_MALLOC_HUGE_FIRST));
+            ACL_CHECK(aclrtMemcpy(directTables_, 2 * tableBytes, sources.data(),
+                                  2 * tableBytes, ACL_MEMCPY_HOST_TO_DEVICE));
+            deviceTable_ = reinterpret_cast<uint64_t>(directTables_) + 2 * tableBytes;
+        } else if (isTriton_) {
             hostTable_ = reinterpret_cast<uint64_t*>(host_ + dataBytes);
             std::array<uint64_t, kMaxLanes * kIO> sources{};
             for (int j = 0; j < lanes_; ++j) {
@@ -517,7 +568,7 @@ public:
         }
     }
 
-    Sample Round(unsigned seed)
+    Sample Round(unsigned seed, bool direct = false)
     {
         std::iota(dstId_.begin(), dstId_.end(), 0);
         std::shuffle(dstId_.begin(), dstId_.end(), std::mt19937(seed));
@@ -526,7 +577,7 @@ public:
         s.submitCpu = sched_getcpu();
         const double cpuStart = CpuMs();
         const auto tBegin = Clock::now();
-        SubmitRound(s);
+        SubmitRound(s, direct);
         const auto tSubmitted = Clock::now();
         DrainRound(s);
         const auto tEnd = Clock::now();
@@ -540,6 +591,66 @@ public:
 
 }  // namespace
 
+#ifdef GLM53_DIRECT_H2D
+int main(int argc, char** argv)
+{
+    try {
+        if (argc != 6) { throw std::invalid_argument("expected device blocks warmup rounds repeat"); }
+        const int device = std::stoi(argv[1]), blocks = std::stoi(argv[2]);
+        const int warmup = std::stoi(argv[3]), rounds = std::stoi(argv[4]), repeat = std::stoi(argv[5]);
+        if (device < 0 || blocks < 4 || blocks > 512 || blocks % 4 || warmup < 0 ||
+            rounds < 1 || repeat < 0) {
+            throw std::invalid_argument("invalid direct pair arguments");
+        }
+        ACL_CHECK(aclInit(nullptr));
+        ACL_CHECK(aclrtSetDevice(device));
+        aclrtHostMemMapCapability cap = ACL_RT_HOST_MEM_MAP_NOT_SUPPORTED;
+        const auto rc = aclrtHostMemMapCapabilities(device, ACL_RT_HAC_TYPE_AIV, &cap);
+        std::printf("device=%d AIV_map_rc=%d AIV_map_supported=%d\n", device, rc, int(cap));
+        std::fflush(stdout);
+        ACL_CHECK(rc);
+        if (cap != ACL_RT_HOST_MEM_MAP_SUPPORTED) {
+            throw std::runtime_error("AIV Host mapping unsupported");
+        }
+        {
+            CompareBench bench(DirectPair4s, MmapRegisterMapped, blocks, nullptr);
+            bench.Setup(device, nullptr, nullptr);
+            for (int pass = 0; pass < 2; ++pass) {
+                const bool direct = (repeat + pass) % 2 != 0;
+                const char* name = direct ? "ascendc-direct" : "native";
+                std::printf("start=%s blocks=%d repeat=%d\n", name, blocks, repeat);
+                std::fflush(stdout);
+                bench.Seed(1);
+                bench.Round(53, direct);
+                bench.Verify();
+                for (int i = 0; i < warmup; ++i) { bench.Round(100u + i, direct); }
+                bench.Seed(2);
+                std::vector<Sample> samples(rounds);
+                for (int r = 0; r < rounds; ++r) {
+                    samples[r] = bench.Round(1000003u * repeat + r, direct);
+                }
+                bench.Verify();
+                std::printf("verified=%s\n", name);
+                for (int r = 0; r < rounds; ++r) {
+                    const auto& s = samples[r];
+                    std::printf("sample=%s,%d,%.9f,%.9f,%.9f,%.9f,%zu,%zu,%zu,%zu,%zu,%zu,%d\n",
+                                name, r, s.wallMs, s.submitMs, s.waitMs, s.cpuMs,
+                                size_t(s.bytes), size_t(s.ios), size_t(s.h2dCalls),
+                                size_t(s.kernelCalls), size_t(s.dstUploadCalls),
+                                size_t(s.streamSyncCalls), s.submitCpu);
+                }
+                std::fflush(stdout);
+            }
+        }
+        ACL_CHECK(aclrtResetDevice(device));
+        ACL_CHECK(aclFinalize());
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "direct probe failed: %s\n", e.what());
+        return 1;
+    }
+}
+#else
 extern "C" int RunCompare(int device, int schemeId, int memModeId, int blocks, int warmup,
                           int rounds, int repeat, aclrtStream* external, Prepare prepare,
                           Launch launch, Sample* samples)
@@ -589,3 +700,4 @@ extern "C" int RunCompare(int device, int schemeId, int memModeId, int blocks, i
         return 1;
     }
 }
+#endif
