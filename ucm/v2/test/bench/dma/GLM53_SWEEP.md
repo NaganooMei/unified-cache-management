@@ -1,0 +1,50 @@
+# 苏州 22 · A5 单卡 H2D 单项测试
+
+在仓库根目录运行 `python3 -u ucm/v2/test/bench/dma/run_glm53_sweep.py`。默认 device 0、NUMA 3、CPU 288。需 Linux、Python 3.9+、numactl、g++、含 bisheng 的 CANN 9.3 工具包及匹配的驱动。无需安装 UCM、Mooncake、torch 或 Triton。
+
+- `--dry-run` 只打印矩阵，可在开发机使用。
+- `--smoke-only` 只做小规模验证。默认正式执行也包含冒烟。
+- `--suite memory grid order hal tile` 可选择其中一项或多项。默认全选，重复对照只跑一次。
+- [旧版双基线](GLM53_DIRECT_H2D.md) 入口保持可用。新旧程序共享 GLM-5.3 布局、数据生成、回读校验与直读核函数。
+
+## 五组实验
+
+| 选项 | 组内对照数 | 测量方法 |
+|---|---:|---|
+| memory | 19 | 整存取 4 流，packed、native、direct 按下表组合 |
+| grid | 22 | anon 上整存取和逐层各有 1 组 native、10 组 direct。1/4 流 × blockDim 4/8/16/32/48 |
+| order | 8 | anon 上两种模式各跑 native、direct 的原序与 Host 地址升序。4 流，direct 的 blockDim 为 32 |
+| hal | 10 | anon、malloc、memfd-pin、memfd、huge 各跑 native 和 Mooncake UB DMA。整存取 |
+| tile | 4 | anon 整存取 4 流，blockDim 32，32/64 KiB 分片 × 1/2 缓冲。双缓冲在同一 Tensor 内提前读取下一片 |
+
+以上有重复，合并后 51 组。先看同内存、同模式的 native 和 direct。packed 仅衡量整块 H2D 链路速度，不执行最终散射。并发推荐按每个模式达到峰值 95% 的最小 streams × blockDim 计算，这个乘积只代表逻辑并行块数，无法推断实际核占用或并跑收益。
+
+| 标记 | Host 数据内存 | 路径 |
+|---|---|---|
+| anon | MAP_SHARED 匿名 mmap + RegisterV2(MAPPED)，与旧基线一致 | 三种 |
+| memfd / huge | 共享 memfd，前者请求透明大页，后者显式申请 2 MiB HugeTLB。均注册 MAPPED | 三种 |
+| memfd-pin / huge-pin | 同上，注册 PINNED，验证 StoreV2 的注册方式 | packed、native |
+| malloc | aclrtMallocHost。仅 direct 再注册 MAPPED | 三种 |
+| vmm | HOST_NUMA + ACL_DDR_MEM_HUGE，按粒度分配并映射，设置 Host 权限。direct 再设置设备访问权限 | 三种，分别验证 |
+
+分开进程申请内存，日志记录 NUMA、smaps、初始化时间。透明大页是否生效要看日志，不能仅按申请参数下结论。大页不足时禁止更改系统配置或静默改用普通页。VMM 和 HAL 属于能力探测，错误会单独记录。这里不验证跨进程共享或 O_DIRECT。
+
+## 负载与计时
+
+- 512 个 KV block，每块 78 层，按字节为 `[16384,512,83968] × 2 + [16384,512,83968,83968,83968,83968] × 19`，只构造有效 Tensor。每块有效 6,904,320 B，步长 6,905,856 B，每轮有效 3,535,011,840 B。
+- Host 块固定打散，目标块逐轮置换，固定种子。native 逐 Tensor 调用 61,440 次 aclrtMemcpyAsync。packed 每块一次共 512 次。direct 按流每批一次 Ascend C AIV Kernel，读 Host 映射地址，写入最终分散的 HBM 位置。
+- direct 的源地址与长度表固定，初始化时上传。目标地址每轮重建并上传，共 480 KiB，计入提交。为隔离数据内存变量，新程序所有 direct 组都单独使用 aclrtMallocHost 作目标表暂存。旧版目标表在数据区尾部。两版对比时请标注这点。
+- 整存取轮末同步。逐层每层同步，21 层各 1,536 个 Tensor，57 层各 512 个。逐层 direct 单流 78 次启动、4 流 312 次。排序组计入每轮一次的 block 排序时间，78 层共用顺序，按相同置换绑定源和目标。
+- 每组先冒烟，再独立启动 3 次，重复之间按固定种子打乱测试顺序。每次先单轮全量回读校验，预热 5 轮，换数据后正式 20 轮，末轮再全量校验。建表、提交、同步均在计时内。初始化、生成目标置换和回读在计时外。记录单提交线程 CPU 时间。等待是各同步窗口的墙钟时间之和，包含轮询，不等于设备纯搬运耗时。
+
+## HAL 口径
+
+取自 [Mooncake 4078338c](https://github.com/kvcache-ai/Mooncake/tree/4078338c11dd930d85921dd5061637056a94b4eb/mooncake-transfer-engine/allocator/ascend_allocator) 的 UbDmaCopyEngine。单调用线程，不创建工作池，保留引擎内置 Host 排序和多队列分片。每轮一次 Submit，Poll 到完成。streams=0 表示由引擎管理内部队列。只要要求回退 ACL 就判为失败，不输出 HAL 带宽。
+
+- wqe_convert 为实际 halAsyncDmaWqeConvert 调用次数，sq_send 为 halSqTaskSend 调用次数。512 是单批转换上限。
+- queues 为完成目标数，poll 为外层 Poll 次数。先检查队列提交和全量校验，再对比同内存的 native。
+- [引入代码](third_party/mooncake/) 保留原始版权及 [Apache 2.0 许可](third_party/mooncake/LICENSE-APACHE)。本地改动包括用 stderr 替代 glog、内联同版本 Ascend950 型号检查、记录缺失符号及转换与提交次数。没有修改 UCM 生产传输路径。
+
+## 产物
+
+`cases.csv` 为计划，`status.csv` 记录冒烟（repeat=-1）和正式运行状态。某组失败即停止该组后续重复，其他组继续，最终返回 2。完整成功返回 0。所有方案通过时有 3,060 条正式轮次、153 条重复汇总、51 条组均值。查看 `rounds.csv`、`summary.csv`、`means.csv`、`REPORT.md`，后两份只收录三次均通过的组。跨重复带宽按总字节/总时间计算。每轮时间使用 P50、最近秩 P95，组内再对三次分位数求平均。
