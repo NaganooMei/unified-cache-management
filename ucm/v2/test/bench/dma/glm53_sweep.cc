@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone A5 H2D microbenchmarks. See GLM53_SWEEP.md.
 #include "glm53_sweep_host.h"
+#include <cstdlib>
+#include <memory>
 
 #ifdef SWEEP_DAVID
 #include "third_party/memfabric/david.h"
@@ -22,6 +24,7 @@ struct Options {
 
 struct Sample {
     double wall = 0, wait = 0, cpu = 0, sort = 0;
+    std::array<double, kLayers> layerMs{};
     size_t bytes = 0, ios = 0, copies = 0, launches = 0, uploads = 0, syncs = 0;
     size_t converts = 0, sends = 0, queues = 0, polls = 0;
 };
@@ -44,17 +47,25 @@ class Sweep : public Glm53Layout {
     uint64_t* targets_ = nullptr;
     Byte* tables_ = nullptr;
     std::vector<void*> dst_;
+    const bool trace_ = std::getenv("GLM53_TRACE") != nullptr;
+    const bool window_ = std::getenv("GLM53_WINDOW") != nullptr;
+    const bool strict_ = std::getenv("GLM53_STRICT") != nullptr;
+    std::vector<Byte> reference_;
+    Byte* source_ = nullptr;
 #ifdef SWEEP_DAVID
     // One internal HybmStream per submitting thread, as in MemFabric.
     std::unique_ptr<ock::mf::HybmStream> sdma_;
 
     void SubmitDavidGroup(const Group& g, Sample& s)
     {
-        auto* base = static_cast<Byte*>(region_.alias);
+        auto* base = source_;
         uintptr_t src = 0, dst = 0;
         size_t len = 0;
         auto flush = [&] {
             if (len) {
+                if (window_ && ock::mf::davidSends && ock::mf::davidSends % 1024 == 0) {
+                    ACL_CHECK(sdma_->Synchronize());
+                }
                 ACL_CHECK(ock::mf::SubmitDavid(sdma_.get(), reinterpret_cast<void*>(dst),
                                                reinterpret_cast<const void*>(src), len));
             }
@@ -115,7 +126,7 @@ class Sweep : public Glm53Layout {
         for (auto g : groups_) {
             for (int lane = 0; lane < opt_.streams; ++lane) {
                 for (int p = lane; p < blocks_; p += opt_.streams) {
-                    auto base = reinterpret_cast<uint64_t>(region_.alias) +
+                    auto base = reinterpret_cast<uint64_t>(source_) +
                                 size_t(opt_.sorted ? p : hostId_[p]) * kStride;
                     for (int i = g.first; i < g.first + g.count; ++i) {
                         src.push_back(base + tensors_[i].packed);
@@ -143,16 +154,28 @@ class Sweep : public Glm53Layout {
                                 reinterpret_cast<uint64_t>(DisjointOutput(t, dstId_[b])), t.bytes});
             }
         }
-        tickets_.clear();
-        // Empty TaskRunner selects upstream's single caller, multiple hardware queues.
-        auto rc = hal_.Submit(true, ops_, {}, tickets_);
-        if (rc == UbDmaSubmitResult::kFallbackAcl) {
-            throw std::runtime_error("HAL requested ACL fallback (not executed)");
+        // An independent bounded variant uses the same UB DMA engine and polling.
+        auto send = [&](auto& ops) {
+            tickets_.clear();
+            const auto rc = hal_.Submit(true, ops, {}, tickets_);
+            if (rc == UbDmaSubmitResult::kFallbackAcl) {
+                throw std::runtime_error("HAL requested ACL fallback (not executed)");
+            }
+            if (rc != UbDmaSubmitResult::kSubmitted || tickets_.empty()) {
+                throw std::runtime_error("HAL submit failed");
+            }
+            s.queues = std::max(s.queues, tickets_.size());
+        };
+        if (!window_) {
+            send(ops_);
+        } else {
+            std::vector<UbDmaCopyOp> chunk;
+            for (size_t i = 0; i < ops_.size(); i += kIO) {
+                if (i) { Drain(s); }
+                chunk.assign(ops_.begin() + i, ops_.begin() + std::min(i + kIO, ops_.size()));
+                send(chunk);
+            }
         }
-        if (rc != UbDmaSubmitResult::kSubmitted || tickets_.empty()) {
-            throw std::runtime_error("HAL submit failed");
-        }
-        s.queues = std::max(s.queues, tickets_.size());
 #elif defined(SWEEP_KERNEL)
         const size_t per = (blocks_ / lanes) * g.count;
         const size_t start = size_t(g.first) * blocks_;
@@ -192,13 +215,14 @@ class Sweep : public Glm53Layout {
                         DisjointOutput(tensors_[g.first + j], dstId_[order_[p]]);
                 }
             }
+            const auto direction = opt_.engine == "d2d" ? ACL_MEMCPY_DEVICE_TO_DEVICE
+                                                        : ACL_MEMCPY_HOST_TO_DEVICE;
             for (int p = 0; p < blocks_; ++p) {
-                auto* in = Input(order_[p]);
+                auto* in = source_ + size_t(hostId_[order_[p]]) * kStride;
                 for (int j = 0; j < g.count; ++j) {
                     const auto& t = tensors_[g.first + j];
                     ACL_CHECK(aclrtMemcpyAsync(dst_[p * g.count + j], t.bytes, in + t.packed,
-                                               t.bytes, ACL_MEMCPY_HOST_TO_DEVICE,
-                                               streams_[p % lanes]));
+                                               t.bytes, direction, streams_[p % lanes]));
                     ++s.copies;
                 }
             }
@@ -249,11 +273,16 @@ class Sweep : public Glm53Layout {
                       [&](int a, int b) { return hostId_[a] < hostId_[b]; });
             s.sort = Ms(start);
         }
+        int layer = 0;
+        auto begin = Clock::now();
         for (const auto& g : groups_) {
             Submit(g, s);
             const auto submitted = Clock::now();
             Drain(s);
-            s.wait += Ms(submitted);
+            const auto drained = Clock::now();
+            s.wait += std::chrono::duration<double, std::milli>(drained - submitted).count();
+            s.layerMs[layer++] = std::chrono::duration<double, std::milli>(drained - begin).count();
+            begin = drained;
         }
         s.wall = Ms(start);
         s.cpu = CpuMs() - cpu;
@@ -279,7 +308,7 @@ public:
         MakeGroups();
     }
 
-    void Run()
+    void Run(Byte* imported = nullptr, uint32_t key = 1)
     {
         const auto start = Clock::now();
 #ifdef SWEEP_KERNEL
@@ -290,9 +319,17 @@ public:
             throw std::runtime_error("AIV mapping unsupported");
         }
 #endif
-        region_.Allocate(opt_.mem, opt_.device, opt_.node, blocks_,
-                         opt_.engine == "direct" || opt_.engine == "david");
-        host_ = region_.ptr;
+        if (imported) {
+            // The peer mapping is device-only. CPU verification uses an independent pattern.
+            reference_.resize(size_t(blocks_) * kStride);
+            host_ = reference_.data();
+            source_ = imported;
+        } else {
+            const bool alias = opt_.engine == "direct" || opt_.engine == "david";
+            region_.Allocate(opt_.mem, opt_.device, opt_.node, blocks_, alias);
+            host_ = region_.ptr;
+            source_ = alias ? static_cast<Byte*>(region_.alias) : host_;
+        }
         ACL_CHECK(aclrtMalloc(&output_, size_t(blocks_) * kPayload, ACL_MEM_MALLOC_HUGE_FIRST));
 #ifdef SWEEP_DAVID
         MfHal::LoadStream();
@@ -312,16 +349,47 @@ public:
 #endif
 #endif
         std::printf("setup_ms=%.6f\n", Ms(start));
-        Seed(1);
+        std::printf("preflight blocks=%d window=%d strict=%d trace=%d\n", blocks_,
+                    window_, strict_, trace_);
+        Seed(key);
         Round(53);
-        Verify();
-        for (int i = 0; i < opt_.warmup; ++i) { Round(100u + i); }
-        Seed(2);
+        try {
+            Verify();
+        } catch (const std::exception&) {
+#ifdef SWEEP_HAL
+            // A late match still fails the case. Never include a grace period in bandwidth.
+            if (trace_) {
+                usleep(100000);
+                try {
+                    Verify();
+                    std::fprintf(stderr, "ub_delayed_match=1 after_ms=100\n");
+                } catch (const std::exception&) {
+                    std::fprintf(stderr, "ub_delayed_match=0 after_ms=100\n");
+                }
+            }
+#endif
+            throw;
+        }
+        std::printf("preflight=ok\n");
+        for (int i = 0; i < opt_.warmup; ++i) {
+            Round(100u + i);
+            if (strict_) { Verify(); }
+        }
+        Seed(imported ? key : key + 1);
         std::vector<Sample> samples(opt_.rounds);
-        for (int i = 0; i < opt_.rounds; ++i) { samples[i] = Round(1000003u * opt_.repeat + i); }
-        Verify();
+        for (int i = 0; i < opt_.rounds; ++i) {
+            if (trace_) { std::printf("formal=%d\n", i); }
+            if (strict_ && !imported) { Seed(key + 2 + i); }
+            samples[i] = Round(1000003u * opt_.repeat + i);
+            if (strict_ || i + 1 == opt_.rounds) { Verify(); }
+        }
         for (int i = 0; i < opt_.rounds; ++i) {
             const auto& s = samples[i];
+            if (opt_.mode == "layer") {
+                for (int l = 0; l < kLayers; ++l) {
+                    std::printf("layer_ms=%d,%d,%d,%.9f\n", i, l, groups_[l].count, s.layerMs[l]);
+                }
+            }
             std::printf(
                 "sample=%d,%.9f,%.9f,%.9f,%.9f,%.9f,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%d\n",
                 i, s.wall, s.wall - s.wait, s.wait, s.cpu, s.sort, s.bytes, s.ios, s.copies,
@@ -351,6 +419,9 @@ public:
 };
 }  // namespace
 
+#ifdef SWEEP_PEER
+#include "glm53_peer.h"
+#else
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -409,3 +480,4 @@ int main(int argc, char** argv)
         return 1;
     }
 }
+#endif

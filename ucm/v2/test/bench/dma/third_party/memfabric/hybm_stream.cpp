@@ -15,6 +15,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <iostream>
+#include <cstdlib>
 
 #define BM_LOG_INFO(x) do { std::clog << x << std::endl; } while (0)
 #define BM_LOG_ERROR(x) BM_LOG_INFO(x)
@@ -239,8 +240,13 @@ int32_t HybmStream::SubmitTasks(const StreamTask &tasks) noexcept
     BM_ASSERT_LOG_AND_RETURN(inited_, "stream not init!", BM_NOT_INITIALIZED);
     int ret = 0;
     if ((sqTail_ + UN40) % HYBM_SQCQ_DEPTH == sqHead_) {
+        const auto oldHead = sqHead_;
         ret = Synchronize(sqHead_);
-        BM_ASSERT_LOG_AND_RETURN(ret == BM_OK, "stream synchronize failed!", BM_ERROR);
+        if (ret || std::getenv("GLM53_TRACE")) {
+            BM_LOG_INFO("david_internal_sync send=" << davidSends + 1 << " old_head=" << oldHead
+                        << " head=" << sqHead_ << " tail=" << sqTail_ << " ret=" << ret);
+        }
+        if (ret) { return ret; }
     }
 
     BM_ASSERT_LOG_AND_RETURN(((sqTail_ + 1U) % HYBM_SQCQ_DEPTH != sqHead_), "stream if full!", BM_NOT_INITIALIZED);
@@ -389,6 +395,10 @@ int HybmStream::Synchronize(uint32_t task) noexcept
         BM_ASSERT_LOG_AND_RETURN(head < HYBM_SQCQ_DEPTH, "GetSqHead invalid! head:" << head, BM_ERROR);
 
         const int status = GetCqeStatus();
+        if ((retry == 0 || retry == MAX_RETRY - 1) && std::getenv("GLM53_TRACE")) {
+            BM_LOG_INFO("david_query task=" << task << " hw_head=" << head << " sw_head=" << sqHead_
+                        << " tail=" << sqTail_ << " cqe=" << status << " retry=" << retry);
+        }
         if (status < 0) { return BM_ERROR; }
         if (!status) { // no cqe
             while (sqHead_ != head) {
@@ -397,7 +407,10 @@ int HybmStream::Synchronize(uint32_t task) noexcept
         } else {
             uint32_t lastTask = UINT16_MAX;
             ret = ReceiveCqe(lastTask);
-            if (lastTask != UINT16_MAX && lastTask >= HYBM_SQCQ_DEPTH) { return BM_ERROR; }
+            if (lastTask != UINT16_MAX && lastTask >= HYBM_SQCQ_DEPTH) {
+                BM_LOG_ERROR("invalid CQ task=" << lastTask << " head=" << sqHead_ << " tail=" << sqTail_);
+                return BM_ERROR;
+            }
             if (lastTask != UINT16_MAX) {
                 sqHead_ = (lastTask + 1U) % HYBM_SQCQ_DEPTH;
             }
@@ -407,7 +420,11 @@ int HybmStream::Synchronize(uint32_t task) noexcept
         usleep(1U);
     }
 
-    return (retry >= MAX_RETRY ? BM_TIMEOUT : ret);
+    if (retry >= MAX_RETRY) {
+        BM_LOG_ERROR("david_timeout task=" << task << " head=" << sqHead_ << " tail=" << sqTail_);
+        return BM_TIMEOUT;
+    }
+    return ret;
 }
 } // namespace mf
 } // namespace ock

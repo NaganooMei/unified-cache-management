@@ -154,7 +154,7 @@ protected:
         return static_cast<Byte*>(output_) + static_cast<size_t>(id) * kPayload;
     }
 
-    void Seed(uint32_t key)
+    void Fill(uint32_t key)
     {
         for (int b = 0; b < blocks_; ++b) {
             Byte* blockBase = Input(b);
@@ -167,6 +167,11 @@ protected:
                 }
             }
         }
+    }
+
+    void Seed(uint32_t key)
+    {
+        Fill(key);
         ACL_CHECK(aclrtMemset(output_, static_cast<size_t>(blocks_) * kPayload, 0xa5,
                               static_cast<size_t>(blocks_) * kPayload));
     }
@@ -199,6 +204,16 @@ protected:
                 const Byte* expected = Input(inverse[id]) + t.packed;
                 if (std::memcmp(expected, scratch.data() + static_cast<size_t>(id) * t.bytes,
                                 t.bytes) != 0) {
+                    const auto* actual = scratch.data() + static_cast<size_t>(id) * t.bytes;
+                    size_t off = 0;
+                    while (off < t.bytes && expected[off] == actual[off]) { ++off; }
+                    if (off == t.bytes) { throw std::runtime_error("unstable readback"); }
+                    const size_t ti = &t - tensors_.data();
+                    const int slot = hostId_[inverse[id]];
+                    std::fprintf(stderr, "first_mismatch logical=%d host_slot=%d dst=%d tensor=%zu "
+                                 "sorted_op=%zu byte=%zu expected=%u actual=%u\n", inverse[id],
+                                 slot, id, ti, size_t(slot) * kIO + ti, off,
+                                 unsigned(expected[off]), unsigned(actual[off]));
                     throw std::runtime_error("verification failed at dst block " +
                                              std::to_string(id) + " tensor offset " +
                                              std::to_string(t.packed));

@@ -79,19 +79,21 @@ def matrix(suites):
     return list(dict.fromkeys(cases))
 
 
-def execute(cmd, log, timeout):
+def execute(cmd, log, timeout, env=None):
     with log.open("w") as f:
         print(shlex.join(cmd), file=f, flush=True)
-        p = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
+        p = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=timeout, env=env)
     text = log.read_text(errors="replace")
     if p.returncode:
         raise RuntimeError(f"rc={p.returncode} {text.strip().splitlines()[-1][-240:]}")
     return text
 
 
-def build(case, out, cann):
-    exe = out / case.binary
+def build(case, out, cann, peer=False):
+    exe = out / (("peer-" if peer else "") + case.binary)
     args = ["g++", "-std=c++17", "-O3", "-D_GNU_SOURCE"]
+    if peer:
+        args.append("-DSWEEP_PEER")
     if case.engine == "direct":
         args[0] = "bisheng"
         args += ["--npu-arch=dav-3510", "-DSWEEP_KERNEL", f"-DGLM53_TILE_KIB={case.tile}"]
@@ -104,7 +106,7 @@ def build(case, out, cann):
         args += ["-DSWEEP_DAVID", str(HERE / "third_party/memfabric/hybm_stream.cpp")]
     args += [str(HERE / "glm53_sweep.cc"), f"-I{cann}/include", f"-L{cann}/lib64",
              "-lacl_rt", "-ldl", "-pthread", "-o", str(exe)]
-    execute(args, out / f"build-{case.binary}.log", 300)
+    execute(args, out / f"build-{exe.name}.log", 300)
     return exe
 
 
@@ -115,7 +117,7 @@ def parse(case, text, blocks, rounds, cpu):
     rows = []
     syncs = case.streams * (78 if case.mode == "layer" else 1)
     launches = syncs if case.engine == "direct" else 0
-    copies = {"packed": blocks, "native": blocks * IOS_PER_BLOCK}.get(case.engine, 0)
+    copies = {"packed": blocks, "native": blocks * IOS_PER_BLOCK, "d2d": blocks * IOS_PER_BLOCK}.get(case.engine, 0)
     for line in lines:
         if not line.startswith("sample="):
             continue

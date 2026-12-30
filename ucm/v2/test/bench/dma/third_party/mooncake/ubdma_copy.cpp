@@ -20,6 +20,7 @@
 // UCM benchmark adaptation: use stderr, inline the 950 check from
 // ascend_device_index.h, and count HAL calls on the single submitting thread.
 #include <iostream>
+#include <cstdlib>
 #define LOG(level) std::cerr << "\n" #level " "
 
 
@@ -38,6 +39,7 @@
 #include <vector>
 
 namespace mooncake {
+static const bool trace = std::getenv("GLM53_TRACE") != nullptr;
 thread_local size_t conversions = 0;
 thread_local size_t doorbells = 0;
 static bool IsAscendA5Soc() {
@@ -732,6 +734,12 @@ struct UbDmaSlot {
             HalAsyncDmaWqeOutputPara bout{};
             ++conversions;
             const int32_t cret = ops->wqe_convert(dev, &bin, &bout);
+            if (trace) {
+                std::cerr << "ub_convert sq=" << sq_id << " pos=" << pos << " end=" << end
+                          << " offset=" << partial_offset << " requested=" << batch_cnt
+                          << " fixed=" << bout.fixedCnt << " partial=" << bout.fixedSize
+                          << " wqes=" << bout.wqeCnt << " rc=" << cret << '\n';
+            }
             if (cret != kDrvErrorNone) {
                 if (cret == kDrvErrorUninit) {
                     return UbDmaSubmitResult::kFallbackAcl;
@@ -789,6 +797,10 @@ struct UbDmaSlot {
             !SendDoorbell(ops, dev, static_cast<uint16_t>(round_wqes),
                           timeout_ms)) {
             return false;
+        }
+        if (trace) {
+            std::cerr << "ub_submit sq=" << sq_id << " seq=" << submitted_seq
+                      << " wqes=" << round_wqes << " depth=" << jetty_depth << '\n';
         }
         jetty_submitted_wqes += round_wqes;
         inflight_doorbells.emplace_back(submitted_seq, round_wqes);
@@ -1597,6 +1609,9 @@ UbDmaPollResult UbDmaCopyEngine::Poll(
         }
         if (slot.completed_seq < t.target_seq) {
             all_done = false;
+        } else if (trace) {
+            std::cerr << "ub_complete shard=" << t.slot_idx << " sq=" << slot.sq_id
+                      << " completed=" << slot.completed_seq << " target=" << t.target_seq << '\n';
         }
     }
     return all_done ? UbDmaPollResult::kCompleted : UbDmaPollResult::kPending;

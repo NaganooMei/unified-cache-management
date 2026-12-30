@@ -83,6 +83,16 @@ public:
     inline static int (*HalMemTransShareableHandle)(drv_mem_handle_type, struct MemShareHandle *, uint32_t *, uint64_t *) = nullptr;
     inline static int (*HalMemSetPidToShareableHandle)(uint64_t, int*, uint32_t) = nullptr;
 
+    inline static int (*ExportLocal)(drv_mem_handle_t *, drv_mem_handle_type, uint64_t, uint64_t *) = nullptr;
+    inline static int (*ImportLocal)(uint64_t, uint32_t, drv_mem_handle_t **) = nullptr;
+
+    static void LoadLocal()
+    {
+        Resolve(ExportLocal, "halMemExportToShareableHandle");
+        Resolve(ImportLocal, "halMemImportFromShareableHandle");
+        Resolve(HalMemSetPidToShareableHandle, "halMemSetPidToShareableHandle");
+    }
+
     static void LoadShare()
     {
         Resolve(HalMemExport, "halMemExportToShareableHandleV2");

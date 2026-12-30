@@ -26,14 +26,21 @@ class FabricMemory {
     drv_mem_handle_t* handle_ = nullptr;
     void* va_ = nullptr;
     bool mapped_ = false;
+    bool local_ = false;
 
 public:
-    Byte* Map(size_t bytes, int device, MemShareHandle* imported)
+    Byte* Map(size_t bytes, int device, MemShareHandle* imported, bool local)
     {
+        local_ = local;
         MfHal::LoadMemory();
         const auto dev = LogicDevice(device);
         ACL_CHECK(MfHal::HalMemAddressReserve(&va_, bytes, 0, nullptr, 0));
-        if (imported) {
+        if (imported && local_) {
+            MfHal::LoadLocal();
+            uint64_t id{};
+            std::memcpy(&id, imported, sizeof(id));
+            ACL_CHECK(MfHal::ImportLocal(id, dev, &handle_));
+        } else if (imported) {
             MfHal::LoadShare();
             ACL_CHECK(MfHal::HalMemImport(MEM_HANDLE_TYPE_FABRIC, imported, dev, &handle_));
         } else {
@@ -53,8 +60,17 @@ public:
     MemShareHandle Export(int peer)
     {
         if (!handle_ || peer <= 0) { throw std::runtime_error("missing peer or allocation"); }
-        MfHal::LoadShare();
         MemShareHandle share{};
+        if (local_) {
+            MfHal::LoadLocal();
+            uint64_t id{};
+            ACL_CHECK(MfHal::ExportLocal(handle_, MEM_HANDLE_TYPE_NONE, 0, &id));
+            ACL_CHECK(MfHal::HalMemSetPidToShareableHandle(id, &peer, 1));
+            static_assert(sizeof(share) >= sizeof(id));
+            std::memcpy(&share, &id, sizeof(id));
+            return share;
+        }
+        MfHal::LoadShare();
         ACL_CHECK(MfHal::HalMemExport(handle_, MEM_HANDLE_TYPE_FABRIC, 0, &share));
         uint32_t server = 0;
         uint64_t local = 0;
@@ -147,7 +163,7 @@ public:
         const bool both = mem == "4k-both" || mem == "2m-both";
         const bool pin =
             mem == "huge-pin" || mem == "memfd-pin" || mem == "4k-pin" || mem == "2m-pin";
-        const bool fabric = mem == "fabric";
+        const bool fabric = mem == "fabric" || mem == "local";
         const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
         if (small && page != 4096) { throw std::runtime_error("4 KiB base pages unavailable"); }
         const size_t align = (huge || fabric) ? (2u << 20) : page;
@@ -155,7 +171,7 @@ public:
         bytes_ = (requested + align - 1) / align * align;
         if (fabric) {
             isFabric_ = true;
-            ptr = fabric_.Map(bytes_, device, imported);
+            ptr = fabric_.Map(bytes_, device, imported, mem == "local");
             alias = ptr;
         } else if (mem == "vmm") {
             Vmm(device, node, direct);
