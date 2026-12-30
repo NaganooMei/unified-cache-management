@@ -2,7 +2,9 @@
 // Standalone A5 H2D microbenchmarks. See GLM53_SWEEP.md.
 #include "glm53_sweep_host.h"
 
-#ifdef SWEEP_HAL
+#ifdef SWEEP_DAVID
+#include "third_party/memfabric/david.h"
+#elif defined(SWEEP_HAL)
 #include "third_party/mooncake/ubdma_copy.h"
 namespace mooncake {
 extern thread_local size_t conversions, doorbells;
@@ -42,7 +44,42 @@ class Sweep : public Glm53Layout {
     uint64_t* targets_ = nullptr;
     Byte* tables_ = nullptr;
     std::vector<void*> dst_;
-#ifdef SWEEP_HAL
+#ifdef SWEEP_DAVID
+    // One internal HybmStream per submitting thread, as in MemFabric.
+    std::unique_ptr<ock::mf::HybmStream> sdma_;
+
+    void SubmitDavidGroup(const Group& g, Sample& s)
+    {
+        auto* base = static_cast<Byte*>(region_.alias);
+        uintptr_t src = 0, dst = 0;
+        size_t len = 0;
+        auto flush = [&] {
+            if (len) {
+                ACL_CHECK(ock::mf::SubmitDavid(sdma_.get(), reinterpret_cast<void*>(dst),
+                                               reinterpret_cast<const void*>(src), len));
+            }
+        };
+        // Same coalescing rule as HostDataOpSDMA::BatchCopyG2G.
+        for (int b : order_) {
+            for (int i = g.first; i < g.first + g.count; ++i) {
+                const auto& t = tensors_[i];
+                auto in =
+                    reinterpret_cast<uintptr_t>(base + size_t(hostId_[b]) * kStride + t.packed);
+                auto out = reinterpret_cast<uintptr_t>(DisjointOutput(t, dstId_[b]));
+                if (len && src + len == in && dst + len == out) {
+                    len += t.bytes;
+                } else {
+                    flush();
+                    src = in;
+                    dst = out;
+                    len = t.bytes;
+                }
+            }
+        }
+        flush();
+        s.queues = 1;
+    }
+#elif defined(SWEEP_HAL)
     mooncake::UbDmaCopyEngine hal_;
     std::vector<mooncake::UbDmaCopyOp> ops_;
     std::vector<mooncake::UbDmaSlotTarget> tickets_;
@@ -93,8 +130,10 @@ class Sweep : public Glm53Layout {
 
     void Submit(const Group& g, Sample& s)
     {
-        const int lanes = opt_.streams;
-#ifdef SWEEP_HAL
+        [[maybe_unused]] const int lanes = opt_.streams;
+#ifdef SWEEP_DAVID
+        SubmitDavidGroup(g, s);
+#elif defined(SWEEP_HAL)
         using namespace mooncake;
         ops_.clear();
         for (int b : order_) {
@@ -171,7 +210,9 @@ class Sweep : public Glm53Layout {
 
     void Drain(Sample& s)
     {
-#ifdef SWEEP_HAL
+#ifdef SWEEP_DAVID
+        ACL_CHECK(sdma_->Synchronize());
+#elif defined(SWEEP_HAL)
         auto deadline = Clock::now() + std::chrono::seconds(30);
         for (;;) {
             ++s.polls;
@@ -196,7 +237,9 @@ class Sweep : public Glm53Layout {
         std::shuffle(dstId_.begin(), dstId_.end(), std::mt19937(seed));
         std::iota(order_.begin(), order_.end(), 0);
         Sample s;
-#ifdef SWEEP_HAL
+#ifdef SWEEP_DAVID
+        ock::mf::davidSends = ock::mf::davidQueries = 0;
+#elif defined(SWEEP_HAL)
         mooncake::conversions = mooncake::doorbells = 0;
 #endif
         const double cpu = CpuMs();
@@ -214,7 +257,11 @@ class Sweep : public Glm53Layout {
         }
         s.wall = Ms(start);
         s.cpu = CpuMs() - cpu;
-#ifdef SWEEP_HAL
+#ifdef SWEEP_DAVID
+        s.sends = ock::mf::davidSends;
+        s.polls = ock::mf::davidQueries;
+        if (!s.sends || !s.polls) { throw std::runtime_error("no David submissions or queries"); }
+#elif defined(SWEEP_HAL)
         s.converts = mooncake::conversions;
         s.sends = mooncake::doorbells;
         if (!s.sends || !s.converts) { throw std::runtime_error("no hardware submission"); }
@@ -243,10 +290,17 @@ public:
             throw std::runtime_error("AIV mapping unsupported");
         }
 #endif
-        region_.Allocate(opt_.mem, opt_.device, opt_.node, blocks_, opt_.engine == "direct");
+        region_.Allocate(opt_.mem, opt_.device, opt_.node, blocks_,
+                         opt_.engine == "direct" || opt_.engine == "david");
         host_ = region_.ptr;
         ACL_CHECK(aclrtMalloc(&output_, size_t(blocks_) * kPayload, ACL_MEM_MALLOC_HUGE_FIRST));
-#ifdef SWEEP_HAL
+#ifdef SWEEP_DAVID
+        MfHal::LoadStream();
+        sdma_ = std::make_unique<ock::mf::HybmStream>(LogicDevice(opt_.device), 0, 0);
+        ACL_CHECK(sdma_->Initialize());
+        std::printf("david_sdma=1 stream_id=%u sqe_type=%u\n", sdma_->GetId(),
+                    unsigned(ock::mf::RT_STARS_SQE_TYPE_SDMA));
+#elif defined(SWEEP_HAL)
         if (!hal_.IsEnabledForCurrentSoc() || !hal_.Initialize(opt_.device, 30000)) {
             throw std::runtime_error("HAL unavailable: check Ascend950, symbols and UB link");
         }
@@ -279,7 +333,9 @@ public:
 
     ~Sweep()
     {
-#ifdef SWEEP_HAL
+#ifdef SWEEP_DAVID
+        sdma_.reset();
+#elif defined(SWEEP_HAL)
         hal_.Finalize();
 #endif
         for (auto stream : streams_) {
@@ -317,7 +373,11 @@ int main(int argc, char** argv)
             (o.sorted != 0 && o.sorted != 1)) {
             throw std::invalid_argument("bad sweep configuration");
         }
-#ifdef SWEEP_HAL
+#ifdef SWEEP_DAVID
+        if (o.engine != "david" || o.streams || o.sorted || o.dim) {
+            throw std::invalid_argument("David SDMA");
+        }
+#elif defined(SWEEP_HAL)
         if (o.engine != "hal" || o.streams || o.sorted || o.dim) {
             throw std::invalid_argument("HAL");
         }

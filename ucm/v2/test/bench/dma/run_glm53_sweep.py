@@ -15,7 +15,8 @@ import tempfile
 from run_glm53_mem_batch_compare import IOS_PER_BLOCK, PAYLOAD_PER_BLOCK, parse_cpulist, parse_numa_summary
 from run_glm53_scatter import HERE, save
 
-SUITES = ("memory", "grid", "order", "hal", "tile")
+SUITES = ("shared", "memory", "grid", "order", "hal", "tile")
+BACKENDS = ("4k-pin", "4k-map", "4k-both", "2m-pin", "2m-map", "2m-both", "fabric")
 DIMS = (4, 8, 16, 32, 48)
 FIELDS = ("round", "wall_ms", "submit_ms", "wait_ms", "cpu_ms", "sort_ms", "bytes", "ios",
           "h2d", "launch", "upload", "sync", "wqe_convert", "sq_send", "queues", "poll", "cpu")
@@ -40,7 +41,7 @@ class Case:
     def binary(self):
         if self.engine == "direct":
             return f"direct-{self.tile}-{self.buffers}"
-        return "hal" if self.engine == "hal" else "dma"
+        return self.engine if self.engine in ("hal", "david") else "dma"
 
 
 def direct(mem="anon", mode="whole", streams=4, dim=32, ordered=0, tile=32, buffers=1):
@@ -49,6 +50,13 @@ def direct(mem="anon", mode="whole", streams=4, dim=32, ordered=0, tile=32, buff
 
 def matrix(suites):
     cases = []
+    if "shared" in suites:
+        for mem in BACKENDS:
+            cases.append(Case("native", mem))
+            if not mem.endswith("-pin"):
+                cases.append(direct(mem))
+            cases.extend(Case(engine, mem, streams=0) for engine in ("hal", "david"))
+        cases.append(Case("native", "malloc"))
     if "memory" in suites:
         for mem in ("anon", "memfd", "huge", "malloc", "memfd-pin", "huge-pin", "vmm"):
             cases.extend([Case("packed", mem), Case("native", mem)])
@@ -92,6 +100,8 @@ def build(case, out, cann):
         args.append(str(HERE / "glm53_direct_h2d.asc"))
     if case.engine == "hal":
         args += ["-DSWEEP_HAL", str(HERE / "third_party/mooncake/ubdma_copy.cpp")]
+    if case.engine == "david":
+        args += ["-DSWEEP_DAVID", str(HERE / "third_party/memfabric/hybm_stream.cpp")]
     args += [str(HERE / "glm53_sweep.cc"), f"-I{cann}/include", f"-L{cann}/lib64",
              "-lacl_rt", "-ldl", "-pthread", "-o", str(exe)]
     execute(args, out / f"build-{case.binary}.log", 300)
@@ -103,7 +113,6 @@ def parse(case, text, blocks, rounds, cpu):
     if f"verified={case.engine}" not in lines:
         raise ValueError("missing verification")
     rows = []
-    hal = case.engine == "hal"
     syncs = case.streams * (78 if case.mode == "layer" else 1)
     launches = syncs if case.engine == "direct" else 0
     copies = {"packed": blocks, "native": blocks * IOS_PER_BLOCK}.get(case.engine, 0)
@@ -114,11 +123,23 @@ def parse(case, text, blocks, rounds, cpu):
         if len(fields) != len(FIELDS):
             raise ValueError(line)
         vals = [int(fields[0]), *map(float, fields[1:6]), *map(int, fields[6:])]
+        conv, sends, queues, polls = vals[12:16]
+        if case.engine == "david":
+            # For >1 block, different planes cannot be adjacent for consecutive
+            # tensors of the same block. Every original segment needs one SQE.
+            if ("david_sdma=1 " not in text or "sqe_type=11" not in text or
+                    conv or queues != 1 or polls < 1 or
+                    sends != (blocks * IOS_PER_BLOCK if blocks > 1 else 1)):
+                raise ValueError(f"David path not confirmed: {line}")
+        elif case.engine == "hal":
+            if min(conv, sends, queues, polls) <= 0:
+                raise ValueError(f"UB DMA path not confirmed: {line}")
+        elif any(vals[12:16]):
+            raise ValueError(f"unexpected HAL counters: {line}")
         expected = [blocks * PAYLOAD_PER_BLOCK, blocks * IOS_PER_BLOCK, copies, launches, launches, syncs]
         if (vals[0] != len(rows) or vals[-1] != cpu or vals[6:12] != expected or
                 any(v < 0 or not math.isfinite(v) for v in vals[1:6]) or vals[1] <= 0 or
-                abs(vals[1] - vals[2] - vals[3]) > 1e-5 or
-                (min(vals[12:16]) <= 0 if hal else any(vals[12:16]))):
+                abs(vals[1] - vals[2] - vals[3]) > 1e-5):
             raise ValueError(f"counts or timing inconsistent: {line}")
         rows.append(dict(zip(FIELDS, vals)))
     if len(rows) != rounds:
@@ -137,11 +158,11 @@ def summarize(rows):
     return result
 
 
-def report(out, cases, summary, repeats):
+def report(out, cases, summary, repeats, probes=()):
     means, lines = [], ["# GLM-5.3 · A5 H2D", "",
         "512 blocks，78 层，61,440 个 Tensor。每组预热 5 轮，正式 20 轮 × 3 次。",
         "带宽按有效字节和总墙钟时间计算。各项时间单位为 ms，取每次重复的分位数再平均。",
-        "packed 只测整块传输，HAL 使用独立硬件队列并内置排序。仅收录全部重复校验通过的方案。",
+        "hal 为 Mooncake UB DMA，david 为 MemFabric David SDMA。两者使用内部队列。仅收录全部重复校验通过的方案。",
         "", "| 路径 | 内存 | 模式 | 流×维度 | 排序 | 分片KiB×缓冲 | GB/s | P50 | P95 | 提交 | 等待 | CPU |",
         "|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|"]
     for c in cases:
@@ -153,13 +174,37 @@ def report(out, cases, summary, repeats):
         values["GBps"] = repeats / sum(1 / r["GBps"] for r in data)
         means.append(dict(case=c.name, **asdict(c), **values))
         keys = ("GBps", "wall_p50_ms", "wall_p95_ms", "submit_p50_ms", "wait_p50_ms", "cpu_p50_ms")
-        concurrency = f"{c.streams}×{c.dim}" if c.dim else str(c.streams or "HAL")
+        concurrency = f"{c.streams}×{c.dim}" if c.dim else str(c.streams or "内部队列")
         tile = f"{c.tile}×{c.buffers}" if c.tile else "–"
         order = "内置" if c.engine == "hal" else ("升序" if c.ordered else "原序")
         lines.append(f"| {c.engine} | {c.mem} | {c.mode} | {concurrency} | {order} | {tile} | "
                      + " | ".join(f"{values[k]:.3f}" for k in keys) + " |")
     if means:
         save(out / "means.csv", means)
+    if probes:
+        def speed(mem, engine):
+            return next((f"{r['GBps']:.2f}" for r in means
+                         if r["mem"] == mem and r["engine"] == engine), "未完成")
+
+        lines += ["", "## 共享内存对照（GB/s）", "",
+                  "IPC 与直接读写独立验证。两项均通过才列为内存候选。带宽进程单独分配同类内存。",
+                  "", "|内存|IPC|O_DIRECT|候选|Native|Ascend C|UB DMA|David SDMA|",
+                  "|---|---|---|---|---:|---:|---:|---:|"]
+        for mem in BACKENDS:
+            checks = [next(r["status"] for r in probes if r["mem"] == mem and r["test"] == t)
+                      for t in ("ipc", "odirect")]
+            eligible = "是" if checks == ["ok", "ok"] else "否"
+            values = [speed(mem, e) for e in ("native", "direct", "hal", "david")]
+            if mem.endswith("-pin"):
+                values[1] = "不测试"
+            lines.append("|" + "|".join([mem, *checks, eligible, *values]) + "|")
+        lines += ["", "## 硬件队列每轮计数", "",
+                  "|内存|引擎|Tensor|WQE转换|SQ提交|队列|轮询/查询|",
+                  "|---|---|---:|---:|---:|---:|---:|"]
+        for r in means:
+            if r["engine"] in ("hal", "david"):
+                counts = [f"{r[k]:.1f}" for k in ("ios", "wqe_convert", "sq_send", "queues", "poll")]
+                lines.append("|" + "|".join([r["mem"], r["engine"], *counts]) + "|")
     for mode in ("whole", "layer"):
         grid = [r for r in means if r["engine"] == "direct" and r["mode"] == mode and
                 r["mem"] == "anon" and r["ordered"] == 0 and r["tile"] == 32 and r["buffers"] == 1]
@@ -173,9 +218,42 @@ def report(out, cases, summary, repeats):
     (out / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def host_checks(out, cann, args):
+    exe = out / "host-probe"
+    results = []
+    errors = (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired)
+    try:
+        execute(["g++", "-std=c++17", "-O2", "-D_GNU_SOURCE", str(HERE / "glm53_host_probe.cc"),
+                 f"-I{cann}/include", f"-L{cann}/lib64", "-lacl_rt", "-ldl", "-pthread",
+                 "-o", str(exe)], out / "build-host.log", 300)
+        error = ""
+    except errors as exc:
+        error = str(exc)
+    for mem in BACKENDS:
+        for test in ("ipc", "odirect"):
+            log = out / f"check-{mem}-{test}.log"
+            item = dict(mem=mem, test=test, status="ok", log=log.name, error="")
+            try:
+                if error:
+                    item["log"] = "build-host.log"
+                    raise RuntimeError(error)
+                text = execute(["numactl", f"--physcpubind={args.cpu}", f"--membind={args.numa_node}",
+                                str(exe), str(args.device), str(args.numa_node), mem, test,
+                                str(args.io_dir.resolve())], log, 100)
+                if f"verified={test}" not in text.splitlines():
+                    raise ValueError("no verification")
+            except errors as exc:
+                item.update(status="failed", error=str(exc))
+            print(mem, test, item["status"], item["error"], flush=True)
+            results.append(item)
+            save(out / "host_checks.csv", results)
+    return results
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--suite", nargs="+", choices=SUITES, default=list(SUITES))
+    p.add_argument("--suite", nargs="+", choices=SUITES, default=["shared"])
+    p.add_argument("--io-dir", type=Path, default=Path.cwd(), help="existing directory on UCM's POSIX filesystem")
     p.add_argument("--device", type=int, default=0)
     p.add_argument("--numa-node", type=int, default=3)
     p.add_argument("--cpu", type=int, default=288)
@@ -185,6 +263,8 @@ def main():
     cases = matrix(args.suite)
     print(f"unique cases={len(cases)}")
     if args.dry_run:
+        if "shared" in args.suite:
+            print("host checks=14 (7 IPC + 7 O_DIRECT)")
         print("\n".join(c.name for c in cases))
         return
     node, cpu = args.numa_node, args.cpu
@@ -204,6 +284,8 @@ def main():
     with (out / "environment.log").open("w") as f:
         print(args, cann, file=f, flush=True)
         for cmd in (["git", "rev-parse", "HEAD"], ["uname", "-a"], ["g++", "--version"],
+                    ["findmnt", "-T", str(args.io_dir.resolve()), "-o", "TARGET,SOURCE,FSTYPE"],
+                    ["getconf", "PAGESIZE"],
                     ["bisheng", "--version"], ["numactl", "-H"], ["npu-smi", "info", "-t", "topo"]):
             if shutil.which(cmd[0]):
                 try:
@@ -212,6 +294,7 @@ def main():
                     print("timeout", cmd, file=f)
         for path in Path(f"/sys/devices/system/node/node{node}/hugepages").glob("*/*hugepages"):
             print(path, path.read_text().strip(), file=f)
+    probes = host_checks(out, cann, args) if "shared" in args.suite else []
     binaries, statuses, summary, raw = {}, [], [], []
     blocked = set()
     errors = (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired)
@@ -260,9 +343,9 @@ def main():
             statuses.append(status)
             save(out / "status.csv", statuses)
         if not smoke:
-            report(out, cases, summary, 3)
+            report(out, cases, summary, 3, probes)
     print(f"verified={len(cases)-len(blocked)}/{len(cases)} output={out}", flush=True)
-    if blocked:
+    if blocked or any(r["status"] != "ok" for r in probes):
         raise SystemExit(2)
 
 

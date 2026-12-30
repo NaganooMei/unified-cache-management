@@ -1,34 +1,36 @@
-# DS 执行任务 · 苏州 22 · GLM-5.3 A5 H2D 第一批单测
+# DS 执行任务 · 苏州 22 · 共享内存与四种 H2D 搬运引擎
 
-请在苏州 22 的 `lzx-a5-staging-22` 容器，使用 device 0、NUMA 3、CPU 288 实际运行全部 51 组。不要操作现有推理服务，不要与 AISBench 或其他性能测试同时跑。无需安装 UCM、Mooncake、PyTorch 或 Triton。无需调整系统大页、驱动或容器权限。
+在苏州 22 的 `lzx-a5-staging-22` 容器实际执行本次测试。使用 device 0、NUMA 3、CPU 288。不要操作现有推理服务，避开其他压测窗口。只跑本文件指定的 shared 组，本次不扫 blockDim。
 
-## 执行步骤
+## 准备
 
-如未拉取仓库，先用新目录，保留其他工作区。若已经按提示词拉取并切到指定 commit，直接在该目录执行第二段。
+已经拉到指定 commit 时直接进入该工作区。否则在容器中使用独立目录。
 
 ```bash
-work=$(mktemp -d /work/ucm-sweep.XXXXXXXX)
+work=$(mktemp -d /work/ucm-shared.XXXXXXXX)
 git clone --single-branch -b feat/a5-dma-batch https://github.com/NaganooMei/unified-cache-management.git "$work"
 cd "$work"
+git rev-parse HEAD
 ```
 
-先 source 容器里实际安装的 CANN 9.3.0.P257 的 set_env.sh，确认 g++、bisheng、numactl、python3 可用。检查 CPU 288 仍属于 node 3。保留实际 commit 和日志。
+按提示词核对版本。source 容器实际安装的 CANN 9.3.0.P257 的 set_env.sh。确认 python3、numactl、g++、bisheng 可用。无需安装 UCM、Mooncake、MemFabric、Torch 或 Triton。
+
+查看之前苏州 22 的 StoreV1/V2 测试配置和挂载信息，将环境变量 `IO_DIR` 设为 **UCM POSIX 所在本地 SSD 文件系统上已有、可写的测试目录**。优先选同一挂载点的独立临时目录。不可使用 /dev/shm、tmpfs 或容器 overlay 充当本地 SSD。若找不到对应挂载，可在其他可写本地 SSD 目录测试并注明差异。若没有可用 SSD，指定一个不存在的路径让 O_DIRECT 组显式报错，继续其他测试。不改系统大页、驱动、服务或权限。
+
+## 执行
 
 ```bash
 git rev-parse HEAD
-python3 -u ucm/v2/test/bench/dma/run_glm53_sweep.py --device 0 --numa-node 3 --cpu 288
-echo "SWEEP_RC=$?"
+findmnt -T "${IO_DIR:?请先设置 IO_DIR}" -o TARGET,SOURCE,FSTYPE
+python3 -u ucm/v2/test/bench/dma/run_glm53_sweep.py --suite shared \
+  --device 0 --numa-node 3 --cpu 288 --io-dir "$IO_DIR"
+echo "SHARED_RC=$?"
 ```
 
-默认自动编译、冒烟、正式跑。512 blocks、78 层真实 IO，预热 5 轮，正式 20 轮，独立重复 3 次。某组失败时脚本会继续其余组。返回 2 表示有组失败，请照常整理已成功的结果。大页/VMM/HAL 不支持时保留错误，不用其他内存或 ACL 路径替代。只允许修复编译兼容问题，另存补丁并说明。详见[测试方法](ucm/v2/test/bench/dma/GLM53_SWEEP.md)。
+脚本自动编译并完成 14 项功能验证、带宽冒烟和 27 组正式对照。每个正式组为 512 blocks、78 层整存取，5 轮预热、20 轮正式，独立重复 3 次。每项独立记录，部分失败返回 2，继续整理其他组。只修编译兼容问题，保存补丁。禁止更换注册参数、传输引擎、内存类型或回退 ACL。尤其保留 PINNED 取映射地址失败和 HAL 缺失符号的原始错误。
 
 ## 回报
 
-请用简短 Markdown 表格给出带宽、端到端 P50/P95、提交、等待、CPU P50 和三次重复的带宽。优先回答以下问题。
+按 [测试口径](ucm/v2/test/bench/dma/GLM53_SWEEP.md) 整理 Markdown，优先发 7 行内存对照表，列出 IPC、O_DIRECT、Native、Ascend C、Mooncake UB DMA、David SDMA。单位 GB/s，未通过和未测试分开标注。另列 MallocHost 原生参考。再列各路径端到端、提交、等待、CPU P50 及硬件提交次数。重点回答同样注册方式下页型的影响、同样页型下注册方式的影响，以及通过两项功能验证的内存中哪种引擎最快。
 
-1. 同样注册参数下，memfd 换显式大页提升多少？按实际 smaps 和 NUMA 页分布标注。packed 与最终离散拷贝分开比较。
-2. 整存取和逐层分别哪个 streams × blockDim 最快？达到峰值 95% 的最小组合是什么？
-3. 排序、分片、双缓冲各自有多少净收益？
-4. HAL 是否实际提交并通过校验？对比相同内存下的 native，列出 wqe_convert、sq_send、queues、poll。无法运行时列明失败阶段、原始错误码和缺失符号。
-
-附上环境、退出码和通过组数。保留整个 glm53-sweep-* 目录，返回完整路径，包括 REPORT.md、全部 CSV、编译和运行日志。上次双基线的说明保留在 [DS_DIRECT_H2D.md](DS_DIRECT_H2D.md)，本次无需额外运行。
+附上机器、容器、实际 commit、CANN/驱动、CPU、NUMA、页型、IO_DIR 所在挂载、退出码及失败原因。保留并返回整个 glm53-sweep-* 目录路径，包括 REPORT.md、host_checks.csv、status.csv、cases.csv、means.csv、summary.csv、rounds.csv 和日志。

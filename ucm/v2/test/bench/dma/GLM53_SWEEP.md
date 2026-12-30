@@ -4,10 +4,33 @@
 
 - `--dry-run` 只打印矩阵，可在开发机使用。
 - `--smoke-only` 只做小规模验证。默认正式执行也包含冒烟。
-- `--suite memory grid order hal tile` 可选择其中一项或多项。默认全选，重复对照只跑一次。
+- 默认 `--suite shared`。通过 `--io-dir` 指定 UCM POSIX 数据所在文件系统上的可写临时目录。执行步骤见[根目录 DS.md](../../../../../DS.md)。
 - [旧版双基线](GLM53_DIRECT_H2D.md) 入口保持可用。新旧程序共享 GLM-5.3 布局、数据生成、回读校验与直读核函数。
 
-## 五组实验
+## 默认实验 · 共享内存 × 拷贝引擎
+
+固定 512 个 block 及 GLM-5.3 整存取。Native 与 Ascend C 均使用 4 流，直读固定 blockDim 32、32 KiB 单缓冲。两个硬件引擎使用各自的内部队列，streams=0 表示没有传入外部 ACL 流。各路径均为单提交线程。
+
+| 内存标记 | 分配与注册 | Native | Ascend C | Mooncake UB DMA | David SDMA |
+|---|---|---|---|---|---|
+| 4k-pin / 2m-pin | memfd + PINNED | 测 | 不测 | 测 | 先探测地址 |
+| 4k-map / 2m-map | memfd + MAPPED | 测 | 测 | 测 | 测 |
+| 4k-both / 2m-both | memfd + PINNED 和 MAPPED | 测 | 测 | 测 | 测 |
+| fabric | HAL VMM Host DDR 2 MiB | 测 | 测 | 测 | 测 |
+| malloc | aclrtMallocHost | 仅参考 | 不测 | 不测 | 不测 |
+
+共 27 组，全部通过时 rounds.csv 为 1,620 行，summary.csv 为 81 行，means.csv 为 27 行。另有 host_checks.csv 共 14 行。功能项和带宽项分别运行。任何一项失败均返回 2，并保留其他成功组数据。
+
+- 4k 要求基础页 4 KiB，首次触页前显式 MADV_NOHUGEPAGE。2m 使用 MFD_HUGETLB 和 2 MiB 页。两者均 MAP_SHARED。按实际 smaps、numa_maps 确认，无法观测时标未知。
+- fabric 按 [MemFabric 950 路径](https://github.com/Ascend/memfabric_hybrid/blob/004d9317/src/hybm/csrc/mm/hybm_vmm_based_segment.cpp#L147) 调用 halMemCreate，参数 MEM_HOST_SIDE、MEM_HUGE_PAGE_TYPE、MEM_DDR_TYPE。保留本进程 VA，halMemMap 后赋予设备访问权限。NUMA 3 为进程策略，驱动实际落点须单独核对。旧 vmm 组使用 aclrtMallocPhysical，与此组分开。
+- david 从 [MemFabric](third_party/memfabric/README.md) 引入 950 的内部 HybmStream 和 David 描述符，源与目的同时连续才合并。memfd 先调用 aclrtHostGetDevicePointer，失败即停止该组，禁止把未映射 Host 指针传给 SDMA。fabric 用已映射的地址。逐段构造类型 11 的 SQE，经 halSqTaskSend 下发。整存取分散目标下每轮期望 61,440 次提交。队列腾空间时的等待在提交阶段，轮末 Synchronize 单列等待。poll 为实际 halSqCqQuery 调用数，与 Mooncake 外层 Poll 的含义不同。
+- IPC 在 ACL 初始化前 fork，两个进程分别绑定同一张卡。所有者填充一个 block，接收方通过 SCM_RIGHTS 取得 memfd 并独立映射注册，或经单个接收 PID 授权后导入 Fabric 句柄。校验 CPU 读取、H2D 回读、接收方写回。仅验证单机双进程功能，未覆盖跨卡、统一全局地址空间和多 Rank 并发。
+- O_DIRECT 在指定目录创建并立即 unlink 自有临时文件，直接用注册后的 Host 区域 pwrite、fdatasync、清空、pread 一个 6,905,856 B 步长，再做 CPU 和 H2D 回读校验。该项验证文件系统接口兼容性，不能单凭成功断言硬件零拷贝。
+- 两项都成功才列为内存候选。对比同一注册参数的页型差异、同一页型的注册参数差异，再看相同内存上的四条路径。功能失败仍显示通过校验的带宽用于诊断。
+
+## 可选 · 上一版五组实验
+
+使用 `--suite memory grid order hal tile` 复测旧矩阵，重复对照只跑一次。以下计数只适用于旧矩阵。
 
 | 选项 | 组内对照数 | 测量方法 |
 |---|---:|---|
@@ -45,6 +68,6 @@
 - queues 为完成目标数，poll 为外层 Poll 次数。先检查队列提交和全量校验，再对比同内存的 native。
 - [引入代码](third_party/mooncake/) 保留原始版权及 [Apache 2.0 许可](third_party/mooncake/LICENSE-APACHE)。本地改动包括用 stderr 替代 glog、内联同版本 Ascend950 型号检查、记录缺失符号及转换与提交次数。没有修改 UCM 生产传输路径。
 
-## 产物
+## 旧矩阵产物
 
 `cases.csv` 为计划，`status.csv` 记录冒烟（repeat=-1）和正式运行状态。某组失败即停止该组后续重复，其他组继续，最终返回 2。完整成功返回 0。所有方案通过时有 3,060 条正式轮次、153 条重复汇总、51 条组均值。查看 `rounds.csv`、`summary.csv`、`means.csv`、`REPORT.md`，后两份只收录三次均通过的组。跨重复带宽按总字节/总时间计算。每轮时间使用 P50、最近秩 P95，组内再对三次分位数求平均。

@@ -10,7 +10,7 @@ import run_glm53_sweep as sweep
 
 class SweepTests(unittest.TestCase):
     def test_grid_and_memory(self):
-        cases = sweep.matrix(sweep.SUITES)
+        cases = sweep.matrix([s for s in sweep.SUITES if s != "shared"])
         self.assertEqual(len(cases), len({c.name for c in cases}))
         self.assertEqual(len(cases), 51)
         for mode in ("whole", "layer"):
@@ -22,6 +22,37 @@ class SweepTests(unittest.TestCase):
                 self.assertFalse(c.mem.endswith("-pin"))
                 self.assertIn(c.buffers, (1, 2))
                 self.assertIn(c.tile, (32, 64))
+
+    def test_shared(self):
+        cases = sweep.matrix(["shared"])
+        self.assertEqual(len(cases), 27)
+        for mem in sweep.BACKENDS:
+            engines = {c.engine for c in cases if c.mem == mem}
+            expected = {"native", "hal", "david"}
+            if not mem.endswith("-pin"):
+                expected.add("direct")
+            self.assertEqual(engines, expected)
+        self.assertTrue(all(c.mode == "whole" for c in cases))
+        self.assertEqual([c for c in cases if c.mem == "malloc"], [sweep.Case("native", "malloc")])
+
+    def test_david_submission_evidence(self):
+        c = sweep.Case("david", "fabric", streams=0)
+        s = ("david_sdma=1 stream_id=7 sqe_type=11\nverified=david\n"
+             "sample=0,120,100,20,99,0,3535011840,61440,0,0,0,0,0,61440,1,80,288")
+        sweep.parse(c, s, 512, 1, 288)
+        for bad in [s.replace("david_sdma=1", "david_sdma=0"),
+                    s.replace("61440,1,80", "1,1,80"), s.replace("1,80,288", "1,0,288")]:
+            with self.assertRaises(ValueError):
+                sweep.parse(c, bad, 512, 1, 288)
+
+    def test_both_functional_checks_required(self):
+        probes = [dict(mem=m, test=t, status="failed" if t == "odirect" and m == "fabric" else "ok")
+                  for m in sweep.BACKENDS for t in ("ipc", "odirect")]
+        with tempfile.TemporaryDirectory() as d:
+            sweep.report(Path(d), sweep.matrix(["shared"]), [], 3, probes)
+            report = (Path(d) / "REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("|fabric|ok|failed|否|", report)
+            self.assertIn("|4k-pin|ok|ok|是|", report)
 
     def test_layer_counts(self):
         c = sweep.direct(mode="layer")

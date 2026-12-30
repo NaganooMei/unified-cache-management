@@ -5,8 +5,73 @@
 #include <system_error>
 #include <unistd.h>
 #include "glm53_layout.h"
+#include "third_party/memfabric/probe_hal.h"
 
 namespace {
+using MfHal = ock::mf::DlHalApi;
+
+uint32_t LogicDevice(int device)
+{
+    const auto* soc = aclrtGetSocName();
+    if (!soc || !std::strstr(soc, "Ascend950")) { throw std::runtime_error("requires Ascend950"); }
+    int32_t id = -1;
+    ACL_CHECK(aclrtGetLogicDevIdByUserDevId(device, &id));
+    if (id < 0) { throw std::runtime_error("invalid logical device ID"); }
+    return static_cast<uint32_t>(id);
+}
+
+// Local Host mapping following MemFabric's A5 DRAM_MAP_HOST_VA path.
+// This probe does not require a fixed virtual address across processes.
+class FabricMemory {
+    drv_mem_handle_t* handle_ = nullptr;
+    void* va_ = nullptr;
+    bool mapped_ = false;
+
+public:
+    Byte* Map(size_t bytes, int device, MemShareHandle* imported)
+    {
+        MfHal::LoadMemory();
+        const auto dev = LogicDevice(device);
+        ACL_CHECK(MfHal::HalMemAddressReserve(&va_, bytes, 0, nullptr, 0));
+        if (imported) {
+            MfHal::LoadShare();
+            ACL_CHECK(MfHal::HalMemImport(MEM_HANDLE_TYPE_FABRIC, imported, dev, &handle_));
+        } else {
+            drv_mem_prop prop{MEM_HOST_SIDE, 0, 0, MEM_HUGE_PAGE_TYPE, MEM_DDR_TYPE, 0};
+            ACL_CHECK(MfHal::HalMemCreate(&handle_, bytes, &prop, 0));
+        }
+        ACL_CHECK(MfHal::HalMemMap(va_, bytes, 0, handle_, 0));
+        mapped_ = true;
+        drv_mem_access_desc access{};
+        access.location = {dev, MEM_DEV_SIDE};
+        access.type = MEM_ACCESS_TYPE_READWRITE;
+        ACL_CHECK(MfHal::HalMemSetAccess(va_, bytes, &access, 1));
+        std::printf("fabric_mapped=1 logic_device=%u imported=%d\n", dev, imported != nullptr);
+        return static_cast<Byte*>(va_);
+    }
+
+    MemShareHandle Export(int peer)
+    {
+        if (!handle_ || peer <= 0) { throw std::runtime_error("missing peer or allocation"); }
+        MfHal::LoadShare();
+        MemShareHandle share{};
+        ACL_CHECK(MfHal::HalMemExport(handle_, MEM_HANDLE_TYPE_FABRIC, 0, &share));
+        uint32_t server = 0;
+        uint64_t local = 0;
+        ACL_CHECK(
+            MfHal::HalMemTransShareableHandle(MEM_HANDLE_TYPE_FABRIC, &share, &server, &local));
+        ACL_CHECK(MfHal::HalMemSetPidToShareableHandle(local, &peer, 1));
+        return share;
+    }
+
+    ~FabricMemory()
+    {
+        if (mapped_) { MfHal::HalMemUnmap(va_); }
+        if (handle_) { MfHal::HalMemRelease(handle_); }
+        if (va_) { MfHal::HalMemAddressFree(va_); }
+    }
+};
+
 void ReportPages(Byte* ptr, size_t bytes)
 {
     std::ifstream in("/proc/self/smaps");
@@ -29,6 +94,8 @@ void ReportPages(Byte* ptr, size_t bytes)
 
 // One allocation per child process. HugeTLB never silently falls back to THP.
 class SweepHost {
+    FabricMemory fabric_;
+    bool isFabric_ = false;
     int fd_ = -1;
     size_t bytes_ = 0;
     aclrtDrvMemHandle handle_ = nullptr;
@@ -68,15 +135,29 @@ public:
     Byte* ptr = nullptr;
     void* alias = nullptr;
 
-    void Allocate(const std::string& mem, int device, int node, int blocks, bool direct)
+    MemShareHandle Export(int peer) { return fabric_.Export(peer); }
+    int File() const { return fd_; }
+
+    void Allocate(const std::string& mem, int device, int node, int blocks, bool direct,
+                  int sharedFd = -1, MemShareHandle* imported = nullptr)
     {
-        const bool huge = mem == "huge" || mem == "huge-pin";
-        const bool pin = mem == "huge-pin" || mem == "memfd-pin";
-        if (direct && pin) { throw std::invalid_argument("kernel needs an alias"); }
-        const size_t align = huge ? (2u << 20) : static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        const bool huge = mem == "huge" || mem == "huge-pin" || mem == "2m-map" ||
+                          mem == "2m-pin" || mem == "2m-both";
+        const bool small = mem == "4k-map" || mem == "4k-pin" || mem == "4k-both";
+        const bool both = mem == "4k-both" || mem == "2m-both";
+        const bool pin =
+            mem == "huge-pin" || mem == "memfd-pin" || mem == "4k-pin" || mem == "2m-pin";
+        const bool fabric = mem == "fabric";
+        const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        if (small && page != 4096) { throw std::runtime_error("4 KiB base pages unavailable"); }
+        const size_t align = (huge || fabric) ? (2u << 20) : page;
         const size_t requested = size_t(blocks) * kStride;
         bytes_ = (requested + align - 1) / align * align;
-        if (mem == "vmm") {
+        if (fabric) {
+            isFabric_ = true;
+            ptr = fabric_.Map(bytes_, device, imported);
+            alias = ptr;
+        } else if (mem == "vmm") {
             Vmm(device, node, direct);
         } else if (mem == "malloc") {
             void* p = nullptr;
@@ -87,8 +168,12 @@ public:
             int flags = MAP_SHARED;
             if (mem == "anon") {
                 flags |= MAP_ANONYMOUS;
+            } else if (sharedFd >= 0) {
+                fd_ = sharedFd;
             } else {
-                if (mem != "memfd" && !pin && !huge) { throw std::invalid_argument("mem"); }
+                if (mem != "memfd" && !pin && !huge && !small) {
+                    throw std::invalid_argument("mem");
+                }
                 unsigned mode = MFD_CLOEXEC;
                 if (huge) { mode |= MFD_HUGETLB | (21U << MFD_HUGE_SHIFT); }
                 fd_ = memfd_create("glm53-sweep", mode);
@@ -101,13 +186,18 @@ public:
                 throw std::system_error(errno, std::generic_category(), "mmap");
             }
             ptr = static_cast<Byte*>(p);
-            if (!huge && fd_ >= 0 && madvise(ptr, bytes_, MADV_HUGEPAGE)) {
+            if (small && madvise(ptr, bytes_, MADV_NOHUGEPAGE)) {
+                throw std::system_error(errno, std::generic_category(), "MADV_NOHUGEPAGE");
+            }
+            if (!small && !huge && fd_ >= 0 && madvise(ptr, bytes_, MADV_HUGEPAGE)) {
                 std::printf("madvise_thp_errno=%d\n", errno);
             }
         }
-        std::memset(ptr, 0, bytes_);
-        if (!va_ && (!mallocHost_ || direct)) {
-            const unsigned reg = pin ? ACL_HOST_REG_PINNED : ACL_HOST_REG_MAPPED;
+        if (sharedFd < 0 && !imported) { std::memset(ptr, 0, bytes_); }
+        if (!fabric && !va_ && (!mallocHost_ || direct)) {
+            const unsigned reg = both  ? (ACL_HOST_REG_PINNED | ACL_HOST_REG_MAPPED)
+                                 : pin ? ACL_HOST_REG_PINNED
+                                       : ACL_HOST_REG_MAPPED;
             std::printf("register_flags=%u\n", reg);
             ACL_CHECK(aclrtHostRegisterV2(ptr, bytes_, reg));
             registered_ = true;
@@ -127,7 +217,7 @@ public:
             aclrtReleaseMemAddress(va_);
         } else if (mallocHost_) {
             aclrtFreeHost(ptr);
-        } else if (ptr) {
+        } else if (ptr && !isFabric_) {
             munmap(ptr, bytes_);
         }
         if (fd_ >= 0) { close(fd_); }
