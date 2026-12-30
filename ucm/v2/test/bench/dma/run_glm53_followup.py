@@ -13,6 +13,8 @@ import tempfile
 
 from run_glm53_sweep import Case, HERE, build, direct, execute, parse, parse_cpulist, save, summarize
 
+MEMORIES = ("4k-both", "2m-both", "fabric")
+ENGINES = ("native", "direct", "hal", "david")
 PLANS = ("layer", "ipc", "pages", "queues")
 LAYERS = [Case("native", "4k-pin", "layer"), Case("native", "4k-map", "layer"), direct("4k-map", "layer")]
 SIZES = {"david": (4, 16, 17, 18, 512), "hal": (1, 4, 8, 16, 32, 64, 512)}
@@ -33,6 +35,15 @@ class Trial:
         if self.peer >= 0:
             return f"ipc-{self.case.mem}-dev{self.peer}-{self.test}"
         return ("pages-" if self.pages else "") + self.case.name + ("-window" if self.window else "")
+
+
+def matrix():
+    """Exactly one whole-block implementation per memory/engine pair."""
+    return [
+        Trial(direct(m) if e == "direct" else Case(e, m, streams=0 if e in SIZES else 4), window=e in SIZES)
+        for m in MEMORIES
+        for e in ENGINES
+    ]
 
 
 def huge_available(node, root=Path("/")):
@@ -133,6 +144,7 @@ class Runner:
         self.a, self.cann, self.out = args, cann, out
         self.status, self.summary, self.raw, self.layers = [], [], [], []
         self.binaries = {}
+        self.matrix_mode = "matrix" in getattr(args, "suite", ())
         self.dpc = mounted_dtfs(args.io_dir)
 
     def mark(self, name, status, reason="", log="", blocks=0, repeat=-1, phase="resource"):
@@ -181,8 +193,9 @@ class Runner:
                     c.ordered,
                 ]
             env = {k: v for k, v in os.environ.items() if not k.startswith("GLM53_")}
-            if hw:
+            if hw or (self.matrix_mode and t.peer < 0):
                 env["GLM53_STRICT"] = "1"
+            if hw:
                 if not formal:
                     env["GLM53_TRACE"] = "1"
                 if t.window:
@@ -190,7 +203,9 @@ class Runner:
             text = execute(cmd + list(map(str, argv)), log, 260, env)
             if t.peer >= 0:
                 peer_verified(text, t.test)
-            if hw and f"window={int(t.window)} strict=1 trace={int(not formal)}" not in text:
+            if (hw or (self.matrix_mode and t.peer < 0)) and (
+                f"window={int(t.window)} strict=1 trace={int(hw and not formal)}" not in text
+            ):
                 raise ValueError("wrong queue settings")
             if t.test not in ("write", "chain"):
                 if t.peer >= 0 and blocks == 1:
@@ -233,7 +248,7 @@ class Runner:
                         formal.append(t)
         return formal
 
-    def page_checks(self):
+    def page_checks(self, memories=("4k-map", "2m-map"), tests=("ipc", "odirect")):
         exe = self.out / "host-probe"
         try:
             execute(
@@ -255,10 +270,12 @@ class Runner:
                 300,
             )
         except ERRORS as exc:
-            self.mark("page-checks", "failed", str(exc), "build-host.log")
+            for mem in memories:
+                for test in tests:
+                    self.mark(f"pages-{mem}-{test}", "failed", str(exc), "build-host.log")
             return
-        for mem in ("4k-map", "2m-map"):
-            for test in ("ipc", "odirect"):
+        for mem in memories:
+            for test in tests:
                 name = f"pages-{mem}-{test}"
                 if test == "odirect" and not self.dpc:
                     self.mark(name, "skipped", "writable dtfs directory unavailable")
@@ -359,10 +376,109 @@ class Runner:
                 lines.append(
                     f"|{r['case']}|{r['phase']}|{r['blocks']}|{r['status']}|" f"{r['log'] or r['reason']}|"
                 )
+        if self.matrix_mode:
+            lines = self.matrix_report(means)
         (self.out / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def start(self):
+    def run_matrix(self):
         a = self.a
+        trials = matrix()
+        save(
+            self.out / "cases.csv",
+            [
+                dict(
+                    case=t.name,
+                    memory=t.case.mem,
+                    engine=t.case.engine,
+                    mode=t.case.mode,
+                    streams=t.case.streams,
+                    window_ios={"hal": 120, "david": 1024}.get(t.case.engine, 0),
+                )
+                for t in trials
+            ],
+        )
+        try:
+            free, reason = huge_available(a.numa_node)
+        except ERRORS as exc:
+            free, reason = 0, str(exc)
+        self.mark(
+            "HugeTLB",
+            "ok" if free >= HUGE_PAGES else "skipped",
+            f"need {HUGE_PAGES} pages, available {free}, {reason}",
+        )
+        memories = [m for m in MEMORIES if m != "2m-both" or free >= 4]
+        self.page_checks(memories, ("odirect",))
+        # The owner alone performs file IO. Both IPC checks use device addresses on the peer.
+        peers = [a.device]
+        if a.peer_device is not None:
+            peers.append(a.peer_device)
+        else:
+            self.mark("cross-device", "skipped", "no --peer-device")
+        for mem in memories:
+            for dev in peers:
+                self.run(Trial(direct(mem), dev, "direct"), 1)
+                self.run(Trial(Case("d2d", mem), dev, "write"), 1)
+        active = []
+        for t in trials:
+            if t.case.mem == "2m-both" and free < HUGE_PAGES:
+                self.mark(t.name, "skipped", "insufficient 2 MiB HugeTLB pages")
+            elif self.run(t, 512 if t.window else 4):
+                active.append(t)
+        self.formal(active)
+
+    def matrix_report(self, means):
+        values = {r["case"]: r["GBps"] for r in means}
+        statuses = {r["case"]: r["status"] for r in self.status}
+        cases = {(t.case.mem, t.case.engine): t.name for t in matrix()}
+
+        def check(names):
+            states = [statuses.get(name) for name in names]
+            if "failed" in states:
+                return "失败"
+            if all(s == "ok" for s in states):
+                return "通过"
+            return "未完成"
+
+        def ipc(mem, dev):
+            if dev is None:
+                return "未测"
+            return check([f"ipc-{mem}-dev{dev}-{test}" for test in ("direct", "write")])
+
+        def speed(name):
+            if name in values:
+                return f"{values[name]:.3f}"
+            return {"failed": "失败", "skipped": "跳过"}.get(statuses.get(name), "未完成")
+
+        labels = ("mmap 4 KiB + BOTH", "mmap 2 MiB + BOTH", "HAL VMM Host DDR")
+        rows = []
+        for mem, label in zip(MEMORIES, labels):
+            row = {
+                "memory": label,
+                "same_card": ipc(mem, self.a.device),
+                "cross_card": ipc(mem, self.a.peer_device),
+                "DPC": check([f"pages-{mem}-odirect"]),
+            }
+            row.update({e: speed(cases[mem, e]) for e in ENGINES})
+            rows.append(row)
+        save(self.out / "matrix.csv", rows)
+        return [
+            "# GLM-5.3 · 整存取 H2D（GB/s）",
+            "",
+            "|内存|同卡 IPC|跨卡 IPC|DPC O_DIRECT|aclrtMemcpyAsync|Ascend C|Mooncake UB DMA|David SDMA|",
+            "|---|---|---|---|---:|---:|---:|---:|",
+            *["|" + "|".join(row.values()) + "|" for row in rows],
+            "",
+            "512 块，每块 120 个有效 Tensor。5 轮预热，20 轮 × 3 次独立重复。逐轮校验，计时不含验证。",
+            "BOTH 为 PINNED 与 MAPPED。UB DMA 每 120 IO、David 每 1,024 SQE 等待一次，等待计入传输时间。",
+            "IPC 验证 Peer Kernel 读和 D2D 写。DPC 由申请方验证。功能未通过的行仅供诊断。",
+            "带宽为单进程数据。各路径耗时及失败信息见 means.csv、status.csv 和对应日志。",
+        ]
+
+    def start(self):
+
+        a = self.a
+        if self.matrix_mode:
+            self.run_matrix()
         if "layer" in a.suite:
             self.formal([Trial(c) for c in LAYERS if self.run(Trial(c), 32)])
         if "ipc" in a.suite:
@@ -412,7 +528,7 @@ class Runner:
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--suite", nargs="+", choices=PLANS, default=PLANS)
+    p.add_argument("--suite", nargs="+", choices=("matrix", *PLANS), default=["matrix"])
     p.add_argument("--device", type=int, default=0)
     p.add_argument("--peer-device", type=int)
     p.add_argument("--numa-node", type=int, default=3)
@@ -420,10 +536,16 @@ def main():
     p.add_argument("--io-dir", type=Path, default=Path("/mnt/fs_ucm"))
     p.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
+    if "matrix" in a.suite and len(a.suite) != 1:
+        p.error("run matrix separately from diagnostics")
     if a.peer_device is not None and (a.peer_device < 0 or a.peer_device == a.device):
         p.error("--peer-device must be another visible NPU")
     print(a)
     if a.dry_run:
+        if "matrix" in a.suite:
+            print("12 whole-block cases")
+            print("\n".join(t.name for t in matrix()))
+            return 0
         for suite in a.suite:
             print(
                 suite,

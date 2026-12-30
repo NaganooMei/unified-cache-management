@@ -1,41 +1,29 @@
-# DS 执行任务 · 苏州 22 · GLM-5.3 第二轮
+# DS · 苏州 22 · GLM-5.3 整存取 3 × 4
 
-在苏州 22 的 `lzx-a5-staging-22` 容器跑以下四项。使用独立工作目录，核对提示词指定的 commit。不要变更推理服务、系统大页、驱动或挂载。无需安装 UCM、Torch、Triton、Mooncake、MemFabric。
+只跑本页的一张表。固定 512 blocks、78 层、61,440 个有效 Tensor，整存取。预热 5 轮，正式 20 轮 × 3 次，完整通过应有 12 组、36 次重复、720 条正式样本。IPC 和 DPC 只验证功能。不要跑旧 shared、layer、queues 等套件。
 
-## 准备和执行
+## 执行
 
-已在指定提交时跳过 clone。若需拉代码，使用个人仓。
+在苏州 22 宿主机运行。容器为 lzx-a5-staging-22。在容器内用独立目录拉取个人仓 `https://github.com/NaganooMei/unified-cache-management.git` 的 `feat/a5-dma-batch`，检出提示词指定的 commit。无需安装 UCM。确认 CANN 9.3.0.P257 的 set_env.sh 路径，以及 g++、bisheng、numactl、python3 和 findmnt 可用。
 
-```bash
-work=$(mktemp -d /work/ucm-followup.XXXXXXXX)
-git clone --single-branch -b feat/a5-dma-batch https://github.com/NaganooMei/unified-cache-management.git "$work" && cd "$work"
-git rev-parse HEAD
-```
-
-先 source 实际安装的 CANN 9.3.0.P257 的 set_env.sh，确认 python3、g++、bisheng、numactl、findmnt。执行 `mount -t dtfs`、`npu-smi info` 和 `npu-smi info -t topo`。使用 device 0、CPU 288、NUMA 3。选一张可用的不同 NPU，优先同 NUMA，将容器可见卡号填入 PEER。没有第二张可用卡时留空。记录两张卡的逻辑编号及亲和性。
+通过 `mount -t dtfs` 核对 /mnt/fs_ucm。通过 `npu-smi info` 和 `npu-smi info -t topo` 选一张可用的 Peer 卡，优先同 NUMA。主测 device 0、NUMA 3、CPU 288。下面在宿主机 Bash 执行，WORK 填容器内仓库绝对路径，PEER 填确认可用的容器卡号。无第二张可用卡时删掉 --peer-device 及其值。
 
 ```bash
-PEER=''  # 有可用第二张卡时在这里填入编号
-extra=()
-if [[ -n "$PEER" ]]; then extra=(--peer-device "$PEER"); fi
-IO_DIR=/mnt/fs_ucm
-if [[ "$(findmnt -n -T "$IO_DIR" -o FSTYPE)" == dtfs && -w "$IO_DIR" ]]; then
-    IO_DIR=$(mktemp -d "$IO_DIR/ucm-followup.XXXXXXXX")
-fi
-python3 -u ucm/v2/test/bench/dma/run_glm53_followup.py --device 0 --numa-node 3 --cpu 288 \
-    --io-dir "$IO_DIR" "${extra[@]}"
-echo "FOLLOWUP_RC=$?"
+C=lzx-a5-staging-22
+WORK=/work/ucm-matrix-22
+PEER=1
+RUN=$(mktemp -d)
+docker cp "$C:$WORK/ucm/v2/test/bench/dma/run_suzhou22_matrix.py" "$RUN/run.py" || exit 1
+python3 "$RUN/run.py" "$WORK" --temporary-4g --peer-device "$PEER" \
+    --io-dir /mnt/fs_ucm --set-env /usr/local/Ascend/cann-9.3.0.P257/set_env.sh \
+    2>&1 | tee "$RUN/host.log"
+echo "MATRIX_RC=${PIPESTATUS[0]} HOST_LOG=$RUN/host.log"
 ```
 
-DPC 优先用 /mnt/fs_ucm 上的独立目录。该挂载不可用时可使用确认属于 UCM 的其他可写 dtfs 目录，记录挂载。没有可用 DPC 时保留原参数，脚本会跳过 DPC。不要改用本地盘。部分失败返回 2，仅有跳过返回 3，全部成功返回 0。失败也要整理其他组。仅允许修编译兼容问题并附补丁，不用旧 shared 套件代替本轮。可用 `--suite layer ipc pages queues` 的子集单独补测。
+**已授权临时开启大页。** 限苏州 22 的 node 3，2 MiB HugeTLB 空闲池补至 2,048 页，最多新增 4 GiB。使用已有宿主机管理权限。脚本先记原值，按需直接写或用 sudo -n tee 写该节点计数，运行容器后在 finally 中恢复并核对。保留 host.log，检查 before、reserved、restored。已有充足大页时不改配置。若实际权限不足，请用已有授权的管理员环境运行。实际可用不足 1,686 页时保留跳过原因，不能换 THP。异常退出后核对原值，有其他任务同时改动时报告冲突。禁止改全局大页、持久配置、驱动、挂载，禁止清缓存、重启或操作现有推理服务。
 
-## 四项结果分别回报
+## 回报
 
-1. **Layerwise**。4K PINNED 原生、4K MAPPED 原生、4K MAPPED Ascend C。512 块，78 层，4 流，每层同步。列全轮 GB/s、P50/P95、提交、等待、线程 CPU，以及单 Tensor 层、三 Tensor 层的 P50/P95。核对每轮 61,440 个 IO、312 次流同步。Kernel 组另有 312 次启动和 312 次目标表上传。
-2. **IPC**。4K MAPPED、HAL Fabric V2、HAL 普通句柄分别列同卡和跨卡。区分导入、D2D 读、D2D 写、Kernel 读、DPC 往返。报 512 块 Peer 读取带宽和单进程直读对照。DPC 是申请进程读写一个 block，Peer 通过 Kernel 读及 D2D 写，连续两次变更内容。Peer 不用 CPU 访问导入的数据。写回单独校验 1 和 512 块，不排名带宽。
-3. **页型**。报 node 3 HugeTLB 余量、容器限额及 smaps/numa_maps。可用页达到 4 个即做双进程及 DPC 功能检查，达到 1,686 个才交错测 4K/2M MAPPED × Native/Kernel 整存取。资源不足写跳过，不用 THP 替代。
-4. **硬件队列**。固定 4K MAPPED，原始 David SDMA 与每 1,024 个 SQE 同步一次的版本对比。原始 Mooncake UB DMA 与每 120 个 IO 提交并等完成的版本对比。不能回退 ACL。保留所有失败，摘录首错阶段、块数、David 内部返回码和 head/tail/CQE、UB 首错位置及转换完成进度。延迟重读匹配仍算失败。仅把 512 块全部 3 次正式重复通过的组列入带宽表。
+直接贴 `glm53-followup-*/REPORT.md` 的一张表。三行内存为 mmap 4 KiB + BOTH、mmap 2 MiB + BOTH、HAL VMM Fabric，四列带宽为 aclrtMemcpyAsync、Ascend C、Mooncake UB DMA、David SDMA。BOTH 固定 PINNED 与 MAPPED。前两列 4 流，Kernel blockDim 32。后两列保留各自硬件队列，分别每 120 个 IO、每 1,024 个 SQE 等待一次。失败保留原始报错，禁止回退或替换实现。
 
-贴出 Markdown 简表、环境、实际 commit、命令和退出码。保留并回传 `glm53-followup-*` 目录路径，含 REPORT.md、environment.log、status.csv、means.csv、summary.csv、rounds.csv、layers.csv 和全部日志。数据文件按实际成功项生成。
-
-[实验口径](ucm/v2/test/bench/dma/GLM53_SWEEP.md) · [上一轮 shared 任务](ucm/v2/test/bench/dma/DS_SHARED.md)
+同卡和跨卡 IPC 只测 Peer Kernel 读与 D2D 写。DPC O_DIRECT 由申请进程单独验证。单进程带宽不代表跨卡带宽。只对功能通过的行给出候选建议。附实际 commit、Peer、挂载、node 3 大页前后值、退出码和首错摘要。保留整个结果目录和 host.log。返回 2 表示有失败，3 表示有跳过，均继续整理。

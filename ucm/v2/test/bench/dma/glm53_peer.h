@@ -153,7 +153,8 @@ int main(int argc, char** argv)
     const std::string engine = "d2d";
 #endif
     if ((blocks != 1 && blocks != 512) || (test == "chain" && blocks != 1) ||
-        (mem != "fabric" && mem != "local" && mem != "4k-map" && mem != "2m-map")) {
+        (mem != "fabric" && mem != "local" && mem != "4k-map" && mem != "2m-map" &&
+         mem != "4k-both" && mem != "2m-both")) {
         return 1;
     }
     Options o{device, node, blocks,  blocks == 1 ? 0 : 5, blocks == 1 ? 1 : 20,        repeat,

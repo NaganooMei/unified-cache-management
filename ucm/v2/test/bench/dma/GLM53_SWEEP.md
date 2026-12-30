@@ -1,5 +1,9 @@
 # 苏州 22 · A5 单卡 H2D 单项测试
 
+**当前实验按[根目录 DS.md](../../../../../DS.md) 执行。** 宿主机入口 `run_suzhou22_matrix.py` 负责临时大页和恢复，容器入口 `run_glm53_followup.py` 默认只跑整存取 3 × 4。正式带宽均为单进程，所有引擎每轮更换数据、清空输出并回读校验，初始化和校验在计时区间外。队列分批的中间等待计入提交和总耗时。以 `matrix.csv` 为主表。IPC 和 DPC 是单块功能探针。旧诊断需显式指定。
+
+## 旧版脚本
+
 在仓库根目录运行 `python3 -u ucm/v2/test/bench/dma/run_glm53_sweep.py`。默认 device 0、NUMA 3、CPU 288。需 Linux、Python 3.9+、numactl、g++、含 bisheng 的 CANN 9.3 工具包及匹配的驱动。无需安装 UCM、Mooncake、torch 或 Triton。
 
 - `--dry-run` 只打印矩阵，可在开发机使用。
@@ -7,9 +11,9 @@
 - 默认 `--suite shared`。通过 `--io-dir` 指定 UCM POSIX 数据所在文件系统上的可写临时目录。执行步骤见[上一轮 DS_SHARED.md](DS_SHARED.md)。
 - [旧版双基线](GLM53_DIRECT_H2D.md) 入口保持可用。新旧程序共享 GLM-5.3 布局、数据生成、回读校验与直读核函数。
 
-## 第二轮 · Layerwise、跨进程、页型与队列
+## 旧版可选诊断 · Layerwise、跨进程、页型与队列
 
-入口为 `python3 -u ucm/v2/test/bench/dma/run_glm53_followup.py`。按[根目录 DS.md](../../../../../DS.md) 选择 dtfs 目录与可用 Peer 卡。默认执行全部四项。可用 `--suite layer`、`--suite ipc`、`--suite pages`、`--suite queues` 选择子集，或用 `--dry-run` 查看配置。旧脚本仍支持原矩阵。
+显式指定 `run_glm53_followup.py --suite layer ipc pages queues` 才会运行以下四项。可用 `--suite layer`、`--suite ipc`、`--suite pages`、`--suite queues` 选择子集，或用 `--dry-run` 查看配置。旧脚本仍支持原矩阵。
 
 - 所有正式组使用相同 GLM-5.3 布局，每轮 512 块 × 120 个有效 Tensor，共 3,535,011,840 B。每块有效 6,904,320 B，步长 6,905,856 B。各组独立进程预热 5 轮，正式 20 轮，打乱组间先后顺序，重复 3 次。组带宽取有效总字节除以总墙钟时间，组分位数取三次重复分位数的均值。单层分位数按层类型汇总所有正式样本。
 - `layer` 使用现有 Sweep 的 78 次分组，21 层每块 3 IO，57 层每块 1 IO，逐层同步所有 4 流。每轮重排目标块，源地址表预置。计时含目标表构造与上传，层耗时包含提交及完成等待。仅验证传输，不含推理、缓存查找、请求排队和逐块 Event。
@@ -18,7 +22,7 @@
 - `queues` 先做小规模定位。David 比较 4/16/17/18/512 块；UB DMA 比较 1/4/8/16/32/64/512 块，遇到通过到失败的区间时二分第一段。块数改变布局，不能据此断言故障严格单调。原始与 window 各自校验后才进入正式轮。window 仍走原引擎，David 每 1,024 个 SQE 排空，UB DMA 每 120 个 IO 提交并轮询，后者也会改变分片及排序范围。中途等待包含在 Submit 内。队列组每轮完整回读，正式轮计时外更换数据并清空 HBM，诊断日志在带宽轮关闭。未发生 ACL 回退。带宽不含校验耗时，不能代表持续无间隙的吞吐。
 - 只用 `means.csv` 排名。每次重复见 `summary.csv`，逐轮计数见 `rounds.csv`，逐层时间见 `layers.csv`。查看 `status.csv` 和原始日志区分资源不足、未通过校验、队列 API 失败和未执行。返回码 0 为全部通过，2 为存在失败，3 为存在跳过且无失败。
 
-## 默认实验 · 共享内存 × 拷贝引擎
+## 旧版 shared · 共享内存 × 拷贝引擎
 
 固定 512 个 block 及 GLM-5.3 整存取。Native 与 Ascend C 均使用 4 流，直读固定 blockDim 32、32 KiB 单缓冲。两个硬件引擎使用各自的内部队列，streams=0 表示没有传入外部 ACL 流。各路径均为单提交线程。
 
