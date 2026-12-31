@@ -92,10 +92,10 @@ class UltimateTests(unittest.TestCase):
         self.assertEqual(len(specs), 14)
         self.assertEqual(ult.expected_david_v4(specs["david-agg-4sq-whole"])[:2], (15, 60))
         self.assertEqual(ult.expected_david_v4(specs["david-agg-8sq-whole"])[:2], (8, 64))
-        self.assertEqual(ult.expected_david_v4(specs["david-perblk-4sq-whole"])[:3], (16, 64, 512))
+        self.assertEqual(ult.expected_david_v4(specs["david-perblk-4sq-whole"])[:3], (16, 512, 512))
         self.assertEqual(ult.expected_david_v4(specs["david-agg-4sq-layer"])[:3], (78, 312, 396))
         self.assertEqual(ult.expected_david_v4(specs["david-agg-8sq-layer"])[:3], (78, 624, 624))
-        self.assertEqual(ult.expected_david_v4(specs["david-perblk-4sq-layer"])[:3], (78, 312, 39936))
+        self.assertEqual(ult.expected_david_v4(specs["david-perblk-4sq-layer"])[:3], (78, 39936, 39936))
 
     def test_full_14_case_run_and_report(self):
         with tempfile.TemporaryDirectory() as d, patch.object(ult, "build", return_value="exe"), \
@@ -113,7 +113,7 @@ class UltimateTests(unittest.TestCase):
             self.assertIn("整存取", report)
             self.assertIn("Layerwise", report)
             self.assertIn("不聚合 (StoreV2 Event)", report)
-            self.assertIn("不聚合 (逐 Block)", report)
+            self.assertIn("不聚合 (逐 Block CQE)", report)
 
     def test_decode_rejects_bad_event_or_timing_sum(self):
         spec = next(s for s in ult.build_specs() if s.name == "kernel-perblk-4s-layer")

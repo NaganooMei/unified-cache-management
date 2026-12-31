@@ -633,32 +633,58 @@ int HybmStream::Synchronize(uint32_t task) noexcept
     return ret;
 }
 
-int HybmStream::WaitBlockTask(uint32_t taskId, uint32_t &cachedHead) noexcept
+int HybmStream::PollBlockCqes(std::vector<uint32_t> &outTasks) noexcept
 {
     BM_ASSERT_LOG_AND_RETURN(inited_, "stream not init!", BM_NOT_INITIALIZED);
     if (buffered_) { return BM_INVALID_PARAM; }
-    auto inRange = [&](uint32_t head) -> bool {
-        return (head <= sqTail_) ? (taskId >= head && taskId < sqTail_)
-                                 : (taskId >= head || taskId < sqTail_);
-    };
-    const int MAX_RETRY = 100000;
-    int retry = 0;
-    while (cachedHead != sqTail_ && inRange(cachedHead) && retry < MAX_RETRY) {
-        uint32_t head = UINT16_MAX;
-        const int32_t ret = GetSqHead(head);
-        BM_ASSERT_LOG_AND_RETURN(ret == 0, "GetSqHead failed! ret:" << ret, ret);
-        BM_ASSERT_LOG_AND_RETURN(head < sqDepth_, "GetSqHead invalid! head:" << head, BM_ERROR);
-        cachedHead = head;
-        if (!inRange(cachedHead)) { break; }
-        ++retry;
-        usleep(1U);
+    halReportRecvInfo info{};
+    rtLogicCqReport_t reportInfo[RT_MILAN_MAX_QUERY_CQE_NUM] = {};
+    info.type = DRV_LOGIC_TYPE;
+    info.tsId = tsId_;
+    info.cqId = logicCq_;
+    info.timeout = 0;
+    info.cqe_addr = reinterpret_cast<uint8_t *>(reportInfo);
+    info.cqe_num = RT_MILAN_MAX_QUERY_CQE_NUM;
+    info.stream_id = streamId_;
+    info.task_id = UINT16_MAX;
+    info.report_cqe_num = RT_MILAN_MAX_QUERY_CQE_NUM;
+    ++davidQueries;
+    const auto ret = DlHalApi::HalCqReportRecv(deviceId_, &info);
+    if (ret == DRV_ERR_WAIT_TIMEOUT) {
+        return BM_OK;
     }
-    if (retry >= MAX_RETRY && cachedHead != sqTail_ && inRange(cachedHead)) {
-        BM_LOG_ERROR("david_block_timeout task=" << taskId << " hw_head=" << cachedHead
-                     << " tail=" << sqTail_ << " sq=" << sqId_);
-        return BM_TIMEOUT;
+    if (ret != 0) {
+        BM_LOG_ERROR("HalCqReportRecv(perblk) failed: " << ret << " sq=" << sqId_);
+        return BM_DL_FUNCTION_FAILED;
     }
-    return BM_OK;
+    if (info.report_cqe_num > RT_MILAN_MAX_QUERY_CQE_NUM) {
+        BM_LOG_ERROR("Invalid report_cqe_num=" << info.report_cqe_num << " sq=" << sqId_);
+        return BM_INVALID_PARAM;
+    }
+    int32_t retFlag = BM_OK;
+    for (uint32_t idx = 0; idx < info.report_cqe_num; ++idx) {
+        const uint32_t tid = reportInfo[idx].taskId;
+        ++davidReports;
+        if (reportInfo[idx].streamId != streamId_ || tid >= sqDepth_) {
+            BM_LOG_ERROR("unexpected per-block CQE task=" << tid << " depth=" << sqDepth_
+                         << " cqe_stream=" << reportInfo[idx].streamId
+                         << " expected_stream=" << streamId_ << " sq=" << sqId_);
+            retFlag = BM_ERROR;
+        }
+        if (reportInfo[idx].errorCode != 0) {
+            BM_LOG_ERROR("per-block CQE error stream=" << reportInfo[idx].streamId
+                         << " task=" << tid << " sqeType="
+                         << static_cast<uint32_t>(reportInfo[idx].sqeType)
+                         << " err=" << reportInfo[idx].errorCode << "("
+                         << GetCqeErrorStr(reportInfo[idx]) << ")");
+            retFlag = BM_ERROR;
+        }
+        if (tid < sqDepth_) {
+            sqHead_ = (tid + 1U) % sqDepth_;
+            outTasks.push_back(tid);
+        }
+    }
+    return retFlag;
 }
 } // namespace mf
 } // namespace ock

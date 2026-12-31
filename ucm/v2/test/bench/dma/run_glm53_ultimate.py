@@ -42,7 +42,7 @@ def build_specs(modes=("whole", "layer")):
         ("kernel-agg-4s", "Ascend C Kernel (4 Stream)", "聚合 (Stream Sync)", "direct", False, 4),
         ("kernel-perblk-4s", "Ascend C Kernel (4 Stream)", "不聚合 (StoreV2 Event)", "direct", True, 4),
         ("david-agg-4sq", "David SDMA (4 SQ)", "聚合 (波/层尾 CQE)", "david", False, 4),
-        ("david-perblk-4sq", "David SDMA (4 SQ)", "不聚合 (逐 Block)", "david", True, 4),
+        ("david-perblk-4sq", "David SDMA (4 SQ)", "不聚合 (逐 Block CQE)", "david", True, 4),
         ("david-agg-8sq", "David SDMA (8 SQ)", "聚合 (波/层尾 CQE)", "david", False, 8),
     )
     out = []
@@ -55,16 +55,16 @@ def build_specs(modes=("whole", "layer")):
 def expected_david_v4(spec):
     if spec.mode == "whole":
         if spec.per_block:
-            # 120 SQE/block, max 8 blocks/SQ => 32 blocks/wave across 4 SQs => 16 waves, 64 CQEs.
-            return 16, 16 * spec.parallel, BLOCKS, BLOCKS + 64
+            # 120 SQE/block, max 8 blocks/SQ => 32 blocks/wave across 4 SQs => 16 waves, 512 per-block CQEs.
+            return 16, BLOCKS, BLOCKS, BLOCKS + 64
         drains, reports = expected_david_waves(spec.parallel, IOS)
         min_calls = IOS // 256
         return drains, reports, min_calls, min_calls + reports + 16
     # Layerwise: 57 shared (512 ops) + 21 full (1536 ops); both fit in 1 wave for 4 or 8 SQs.
     drains = LAYERS
-    reports = LAYERS * spec.parallel
     if spec.per_block:
-        return drains, reports, LAYER_PER_BLK_OPS, LAYER_PER_BLK_OPS + 128
+        return drains, LAYER_PER_BLK_OPS, LAYER_PER_BLK_OPS, LAYER_PER_BLK_OPS + 128
+    reports = LAYERS * spec.parallel
     # Aggregated layerwise with batch=256:
     # 4 SQ: shared 128 SQE/SQ (1 send) => 57*4=228; full 384 SQE/SQ (2 sends) => 21*4*2=168; total=396
     # 8 SQ: shared 64 SQE/SQ (1 send) => 57*8=456; full 192 SQE/SQ (1 send) => 21*8=168; total=624

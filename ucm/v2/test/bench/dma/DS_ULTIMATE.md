@@ -46,7 +46,7 @@ fi
 3. **`kernel-agg-4s`**：Ascend C Kernel（4 Stream × 32 AIV），每波/每层聚合地址表上传 + 聚合 Launch + `aclrtSynchronizeStream`（Whole=4 次，Layer=312 次）。
 4. **`kernel-perblk-4s`**：Ascend C Kernel（4 Stream × `min(32, count)` AIV，不聚合 Block 模拟 StoreV2），每 Block 独立上传 32B/64B 对齐目标地址 + 1 次 Launch + `aclrtRecordEvent` + 逐 Block `Query/SyncEvent`（Whole=512 次，Layer=39,936 次）。
 5. **`david-agg-4sq`**：David SDMA（A3，4 并行 Runtime SQ，batch=256），批尾/层尾 CQE（Whole=15 波/60 CQE，Layer=78 层/312 CQE，0 批间 drain）。
-6. **`david-perblk-4sq`**：David SDMA（A3，4 并行 Runtime SQ，不聚合 Block 模拟 StoreV2），每 Block 独立 1 次 `halSqTaskSend`（Whole=512 次，Layer=39,936 次）+ 逐 Block `WaitBlockTask` 追踪完成 + 波/层尾 CQE 校验。
+6. **`david-perblk-4sq`**：David SDMA（A3，4 并行 Runtime SQ，不聚合 Block 模拟 StoreV2），每 Block 独立 1 次 `halSqTaskSend`（Whole=512 次，Layer=39,936 次）+ 每 Block 尾条置 `wrCqe=1` + 非阻塞 `halCqReportRecv(timeout=0)` 逐 Block 校验 `taskId`（无 `usleep`，多 Block 同时在途，Whole=512 CQE，Layer=39,936 CQE）。
 7. **`david-agg-8sq`**：David SDMA（A3，8 并行 Runtime SQ，batch=256），批尾/层尾 CQE（Whole=8 波/64 CQE，Layer=78 层/624 CQE）。
 
 ### 统一计时口径（`timing_v4`）

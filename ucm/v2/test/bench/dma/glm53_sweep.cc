@@ -159,11 +159,7 @@ class Sweep : public Glm53Layout {
     // One or more internal HybmStreams on the submitting thread (multi-SQ parallel scaling in v3/v4).
     std::vector<std::unique_ptr<ock::mf::HybmStream>> sdmas_;
     std::vector<bool> activeSdma_;
-    struct DavidBlockTask {
-        size_t q;
-        uint32_t taskId;
-    };
-    std::vector<DavidBlockTask> waveTasks_;
+    std::vector<std::vector<uint32_t>> expectedTasksPerSq_;
     size_t expectedReports_ = 0;
     const int prefix_ = std::getenv("GLM53_PREFIX") ? std::stoi(std::getenv("GLM53_PREFIX")) : 0;
     const bool cqe_ = std::getenv("GLM53_CQE") != nullptr;
@@ -178,16 +174,54 @@ class Sweep : public Glm53Layout {
 
     void SyncDavid(Sample* s = nullptr)
     {
-        if (perBlock_ && !waveTasks_.empty()) {
-            std::array<uint32_t, 8> cachedHead{};
+        if (perBlock_) {
+            std::vector<size_t> doneIdx(sdmas_.size(), 0U);
+            size_t remaining = 0U;
             for (size_t q = 0; q < sdmas_.size(); ++q) {
-                if (activeSdma_[q]) { cachedHead[q] = sdmas_[q]->GetSqHeadCached(); }
+                remaining += expectedTasksPerSq_[q].size();
             }
-            for (const auto& bt : waveTasks_) {
-                ACL_CHECK(sdmas_[bt.q]->WaitBlockTask(bt.taskId, cachedHead[bt.q]));
-                if (s) { ++s->eventSyncs; }
+            std::vector<uint32_t> got;
+            got.reserve(32U);
+            const auto deadline = Clock::now() + std::chrono::seconds(10);
+            while (remaining > 0U) {
+                bool progressed = false;
+                for (size_t q = 0; q < sdmas_.size(); ++q) {
+                    if (doneIdx[q] >= expectedTasksPerSq_[q].size()) { continue; }
+                    got.clear();
+                    ACL_CHECK(sdmas_[q]->PollBlockCqes(got));
+                    for (uint32_t tid : got) {
+                        if (doneIdx[q] >= expectedTasksPerSq_[q].size() ||
+                            tid != expectedTasksPerSq_[q][doneIdx[q]]) {
+                            const uint32_t expTid =
+                                doneIdx[q] < expectedTasksPerSq_[q].size()
+                                    ? expectedTasksPerSq_[q][doneIdx[q]]
+                                    : UINT32_MAX;
+                            throw std::runtime_error(
+                                "David per-block CQE task mismatch sq=" + std::to_string(q) +
+                                " got=" + std::to_string(tid) +
+                                " expected=" + std::to_string(expTid));
+                        }
+                        ++doneIdx[q];
+                        --remaining;
+                        if (s) { ++s->eventSyncs; }
+                        progressed = true;
+                    }
+                }
+                if (!progressed && remaining > 0U) {
+                    if (Clock::now() >= deadline) {
+                        for (size_t q = 0; q < sdmas_.size(); ++q) {
+                            if (doneIdx[q] < expectedTasksPerSq_[q].size()) {
+                                sdmas_[q]->Snapshot("perblk_timeout");
+                            }
+                        }
+                        throw std::runtime_error("David per-block CQE poll timed out, remaining=" +
+                                                 std::to_string(remaining));
+                    }
+                    std::this_thread::yield();
+                }
             }
-            waveTasks_.clear();
+            for (auto& v : expectedTasksPerSq_) { v.clear(); }
+            return;
         }
         for (size_t q = 0; q < sdmas_.size(); ++q) {
             if (!activeSdma_[q]) { continue; }
@@ -208,26 +242,24 @@ class Sweep : public Glm53Layout {
                 const int waveBlocks = std::min(blocks_, int(qCount) * maxBlocksPerSq);
                 for (int waveB = 0; waveB < blocks_; waveB += waveBlocks) {
                     const int waveEnd = std::min(blocks_, waveB + waveBlocks);
-                    waveTasks_.clear();
-                    waveTasks_.reserve(size_t(waveEnd - waveB));
+                    for (auto& v : expectedTasksPerSq_) { v.clear(); }
                     std::fill(activeSdma_.begin(), activeSdma_.end(), false);
                     for (int p = waveB; p < waveEnd; ++p) {
                         const size_t q = size_t(p - waveB) % qCount;
-                        const bool endWave = (p + int(qCount) >= waveEnd);
                         const int b = order_[p];
                         const auto* baseIn = source_ + size_t(hostId_[b]) * kStride;
                         uint32_t lastTaskId = 0U;
                         for (int j = 0; j < g.count; ++j) {
                             const auto& t = tensors_[g.first + j];
                             const bool lastOfBlk = (j + 1 == g.count);
-                            const bool endWin = lastOfBlk && endWave;
+                            // Per-block independent Send + per-block wrCqe=1 on block's last SQE.
                             ACL_CHECK(ock::mf::SubmitDavid(
                                 sdmas_[q].get(), DisjointOutput(t, dstId_[b]), baseIn + t.packed,
-                                t.bytes, true, endWin, lastOfBlk, &lastTaskId));
+                                t.bytes, true, lastOfBlk, lastOfBlk, &lastTaskId));
                         }
                         activeSdma_[q] = true;
-                        waveTasks_.push_back({q, lastTaskId});
-                        if (endWave && cqe_) { ++expectedReports_; }
+                        expectedTasksPerSq_[q].push_back(lastTaskId);
+                        if (cqe_) { ++expectedReports_; }
                     }
                     if (waveEnd < blocks_) {
                         const double c0 = CpuMs();
@@ -735,6 +767,7 @@ public:
         if (davidRtSq_) { MfHal::LoadRuntimeStream(); }
         sdmas_.reserve(davidQueues_);
         activeSdma_.assign(davidQueues_, false);
+        expectedTasksPerSq_.resize(davidQueues_);
         const uint32_t logicDev = LogicDevice(opt_.device);
         for (size_t q = 0; q < davidQueues_; ++q) {
             auto stm = std::make_unique<ock::mf::HybmStream>(logicDev, 0, 0);
