@@ -110,7 +110,7 @@ def build(case, out, cann, peer=False):
     return exe
 
 
-def parse(case, text, blocks, rounds, cpu):
+def parse(case, text, blocks, rounds, cpu, david_queues=1):
     lines = text.splitlines()
     if f"verified={case.engine}" not in lines:
         raise ValueError("missing verification")
@@ -130,7 +130,7 @@ def parse(case, text, blocks, rounds, cpu):
             # For >1 block, different planes cannot be adjacent for consecutive
             # tensors of the same block. Every original segment needs one SQE.
             if ("david_sdma=1 " not in text or "sqe_type=11" not in text or
-                    conv or queues != 1 or polls < 1 or
+                    conv or queues != david_queues or polls < 1 or
                     sends != (blocks * IOS_PER_BLOCK if blocks > 1 else 1)):
                 raise ValueError(f"David path not confirmed: {line}")
         elif case.engine == "hal":

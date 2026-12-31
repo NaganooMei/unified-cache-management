@@ -149,8 +149,10 @@ class Sweep : public Glm53Layout {
     std::vector<Byte> reference_;
     Byte* source_ = nullptr;
 #ifdef SWEEP_DAVID
-    // One internal HybmStream per submitting thread, as in MemFabric.
-    std::unique_ptr<ock::mf::HybmStream> sdma_;
+    // One or more internal HybmStreams on the submitting thread (multi-SQ parallel scaling in v3).
+    std::vector<std::unique_ptr<ock::mf::HybmStream>> sdmas_;
+    std::vector<bool> activeSdma_;
+    size_t expectedReports_ = 0;
     const int prefix_ = std::getenv("GLM53_PREFIX") ? std::stoi(std::getenv("GLM53_PREFIX")) : 0;
     const bool cqe_ = std::getenv("GLM53_CQE") != nullptr;
     const bool davidRetry_ = std::getenv("GLM53_DAVID_RETRY") != nullptr;
@@ -159,47 +161,89 @@ class Sweep : public Glm53Layout {
             ? static_cast<uint32_t>(std::stoul(std::getenv("GLM53_DAVID_HEAD_UPDATE")))
             : 0U;
     const bool davidRtSq_ = std::getenv("GLM53_DAVID_RT_SQ") != nullptr;
+    const size_t davidQueues_ =
+        std::getenv("GLM53_DAVID_QUEUES") ? std::stoul(std::getenv("GLM53_DAVID_QUEUES")) : 1U;
 
     void SyncDavid()
     {
-        if (queueProbe_ && trace_) { sdma_->Snapshot("before"); }
-        const auto rc = sdma_->Synchronize();
-        if (queueProbe_ && (trace_ || rc)) { sdma_->Snapshot(rc ? "error" : "after"); }
-        ACL_CHECK(rc);
+        for (size_t q = 0; q < sdmas_.size(); ++q) {
+            if (!activeSdma_[q]) { continue; }
+            if (queueProbe_ && trace_) { sdmas_[q]->Snapshot("before"); }
+            const auto rc = sdmas_[q]->Synchronize();
+            if (queueProbe_ && (trace_ || rc)) { sdmas_[q]->Snapshot(rc ? "error" : "after"); }
+            ACL_CHECK(rc);
+        }
     }
 
     void SubmitDavidGroup(const Group& g, Sample& s)
     {
         if (queueProbe_) {
             const int limit = prefix_ ? prefix_ : blocks_ * kIO;
-            for (int n = 0; n < limit; ++n) {
-                const auto& t = tensors_[n % kIO];
-                const int b = n / kIO;
-                const auto* in = source_ + size_t(hostId_[b]) * kStride + t.packed;
-                // For the 2049 probe cross slot zero BEFORE the second sync.
-                const bool cut = prefix_ ? n + 1 == 1024 : (n + 1) % 1024 == 0;
-                const bool end = cut || n + 1 == limit;
-                ACL_CHECK(ock::mf::SubmitDavid(sdma_.get(), DisjointOutput(t, dstId_[b]), in,
-                                               t.bytes, true, end));
-                if (end && n + 1 < limit) {
+            const size_t qCount = sdmas_.size();
+            if (qCount == 1U) {
+                activeSdma_[0] = limit > 0;
+                for (int n = 0; n < limit; ++n) {
+                    const auto& t = tensors_[n % kIO];
+                    const int b = n / kIO;
+                    const auto* in = source_ + size_t(hostId_[b]) * kStride + t.packed;
+                    // For the 2049 probe cross slot zero BEFORE the second sync.
+                    const bool cut = prefix_ ? n + 1 == 1024 : (n + 1) % 1024 == 0;
+                    const bool end = cut || n + 1 == limit;
+                    if (end && cqe_) { ++expectedReports_; }
+                    ACL_CHECK(ock::mf::SubmitDavid(sdmas_[0].get(), DisjointOutput(t, dstId_[b]),
+                                                   in, t.bytes, true, end));
+                    if (end && n + 1 < limit) {
+                        const auto begin = Clock::now();
+                        SyncDavid();
+                        s.inner += Ms(begin);
+                        ++s.drains;
+                    }
+                }
+                s.queues = 1;
+                return;
+            }
+            const int waveCap = int(qCount) * 1024;
+            for (int waveStart = 0; waveStart < limit; waveStart += waveCap) {
+                const int waveOps = std::min(limit - waveStart, waveCap);
+                const int base = waveOps / int(qCount);
+                const int rem = waveOps % int(qCount);
+                int cursor = waveStart;
+                std::fill(activeSdma_.begin(), activeSdma_.end(), false);
+                for (size_t q = 0; q < qCount; ++q) {
+                    const int cnt = base + (int(q) < rem ? 1 : 0);
+                    if (cnt == 0) { continue; }
+                    activeSdma_[q] = true;
+                    if (cqe_) { ++expectedReports_; }
+                    for (int k = 0; k < cnt; ++k, ++cursor) {
+                        const auto& t = tensors_[cursor % kIO];
+                        const int b = cursor / kIO;
+                        const auto* in = source_ + size_t(hostId_[b]) * kStride + t.packed;
+                        const bool end = (k + 1 == cnt);
+                        ACL_CHECK(ock::mf::SubmitDavid(sdmas_[q].get(),
+                                                       DisjointOutput(t, dstId_[b]), in, t.bytes,
+                                                       true, end));
+                    }
+                }
+                if (waveStart + waveOps < limit) {
                     const auto begin = Clock::now();
                     SyncDavid();
                     s.inner += Ms(begin);
                     ++s.drains;
                 }
             }
-            s.queues = 1;
+            s.queues = qCount;
             return;
         }
+        activeSdma_[0] = true;
         auto* base = source_;
         uintptr_t src = 0, dst = 0;
         size_t len = 0;
         auto flush = [&] {
             if (len) {
                 if (window_ && ock::mf::davidSends && ock::mf::davidSends % 1024 == 0) {
-                    ACL_CHECK(sdma_->Synchronize());
+                    ACL_CHECK(sdmas_[0]->Synchronize());
                 }
-                ACL_CHECK(ock::mf::SubmitDavid(sdma_.get(), reinterpret_cast<void*>(dst),
+                ACL_CHECK(ock::mf::SubmitDavid(sdmas_[0].get(), reinterpret_cast<void*>(dst),
                                                reinterpret_cast<const void*>(src), len));
             }
         };
@@ -415,6 +459,7 @@ class Sweep : public Glm53Layout {
         std::iota(order_.begin(), order_.end(), 0);
         Sample s;
 #ifdef SWEEP_DAVID
+        expectedReports_ = 0;
         ock::mf::davidSends = ock::mf::davidQueries = 0;
         ock::mf::davidCalls = ock::mf::davidReports = ock::mf::davidRetries = 0;
         ock::mf::davidSendMs = 0;
@@ -457,7 +502,7 @@ class Sweep : public Glm53Layout {
         s.reports = ock::mf::davidReports;
         s.retries = ock::mf::davidRetries;
         if (queueProbe_ && (s.sends != (prefix_ ? size_t(prefix_) : s.ios) ||
-                            (cqe_ && s.reports != s.drains))) {
+                            (cqe_ && s.reports != expectedReports_))) {
             throw std::runtime_error("David SQE/CQE count mismatch");
         }
         if (!s.sends || !s.polls) { throw std::runtime_error("no David submissions or queries"); }
@@ -520,20 +565,30 @@ public:
         }
         ACL_CHECK(aclrtMalloc(&output_, size_t(blocks_) * kPayload, ACL_MEM_MALLOC_HUGE_FIRST));
 #ifdef SWEEP_DAVID
+        if (davidQueues_ < 1U || davidQueues_ > 8U || (davidQueues_ > 1U && (!queueProbe_ || prefix_))) {
+            throw std::invalid_argument("invalid David queues");
+        }
         if (prefix_ && (!queueProbe_ || prefix_ < 1 || prefix_ > 2049 || prefix_ > blocks_ * kIO)) {
             throw std::invalid_argument("invalid David prefix");
         }
         MfHal::LoadStream();
         if (davidRtSq_) { MfHal::LoadRuntimeStream(); }
-        sdma_ = std::make_unique<ock::mf::HybmStream>(LogicDevice(opt_.device), 0, 0);
-        ACL_CHECK(davidRtSq_ ? sdma_->InitializeRuntime() : sdma_->Initialize());
-        if (queueProbe_) {
-            sdma_->ConfigureProbe(std::stoi(std::getenv("GLM53_QUEUE")), cqe_, trace_, davidRetry_,
-                                  davidHeadUpd_);
+        sdmas_.reserve(davidQueues_);
+        activeSdma_.assign(davidQueues_, false);
+        const uint32_t logicDev = LogicDevice(opt_.device);
+        for (size_t q = 0; q < davidQueues_; ++q) {
+            auto stm = std::make_unique<ock::mf::HybmStream>(logicDev, 0, 0);
+            ACL_CHECK(davidRtSq_ ? stm->InitializeRuntime() : stm->Initialize());
+            if (queueProbe_) {
+                stm->ConfigureProbe(std::stoi(std::getenv("GLM53_QUEUE")), cqe_, trace_,
+                                    davidRetry_, davidHeadUpd_);
+            }
+            sdmas_.push_back(std::move(stm));
         }
-        std::printf("david_sdma=1 stream_id=%u sqe_type=%u rt_sq=%d retry=%d head_update=%u\n",
-                    sdma_->GetId(), unsigned(ock::mf::RT_STARS_SQE_TYPE_SDMA), int(davidRtSq_),
-                    int(davidRetry_), davidHeadUpd_);
+        std::printf(
+            "david_sdma=1 stream_id=%u sqe_type=%u rt_sq=%d retry=%d head_update=%u queues=%zu\n",
+            sdmas_[0]->GetId(), unsigned(ock::mf::RT_STARS_SQE_TYPE_SDMA), int(davidRtSq_),
+            int(davidRetry_), davidHeadUpd_, davidQueues_);
 #elif defined(SWEEP_HAL)
         if (ubThreads_ < 1U || ubThreads_ > 8U) { throw std::invalid_argument("invalid UB threads"); }
         if (ubThreads_ > 1U) {
@@ -632,7 +687,7 @@ public:
     ~Sweep()
     {
 #ifdef SWEEP_DAVID
-        sdma_.reset();
+        sdmas_.clear();
 #elif defined(SWEEP_HAL)
         ubPool_.reset();
         hal_.Finalize();

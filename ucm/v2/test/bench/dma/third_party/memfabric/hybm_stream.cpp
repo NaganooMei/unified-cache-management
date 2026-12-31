@@ -340,10 +340,10 @@ void HybmStream::Snapshot(const char *phase) const
     const auto depth = read(DRV_SQCQ_PROP_SQ_DEPTH);
     const auto head = read(DRV_SQCQ_PROP_SQ_HEAD);
     const auto tail = read(DRV_SQCQ_PROP_SQ_TAIL);
-    BM_LOG_INFO("david_snapshot phase=" << phase << " submitted=" << davidSends
-                << " calls=" << davidCalls << " depth=" << depth << " hw_head=" << head
-                << " hw_tail=" << tail << " sw_head=" << sqHead_ << " sw_tail=" << sqTail_
-                << " reports=" << davidReports);
+    BM_LOG_INFO("david_snapshot phase=" << phase << " sq=" << sqId_ << " stream=" << streamId_
+                << " submitted=" << davidSends << " calls=" << davidCalls << " depth=" << depth
+                << " hw_head=" << head << " hw_tail=" << tail << " sw_head=" << sqHead_
+                << " sw_tail=" << sqTail_ << " reports=" << davidReports);
 }
 
 void HybmStream::ConfigureProbe(uint32_t batch, bool cqe, bool trace, bool retryNoRes,
@@ -559,7 +559,10 @@ int32_t HybmStream::ReceiveCqe(uint32_t &lastTask)
             }
             if (requireCqe_ && (reportInfo[idx].streamId != streamId_ ||
                                 lastTask != (sqTail_ + sqDepth_ - 1U) % sqDepth_)) {
-                BM_LOG_ERROR("unexpected window CQE task=" << lastTask);
+                BM_LOG_ERROR("unexpected window CQE task=" << lastTask
+                             << " expected_task=" << ((sqTail_ + sqDepth_ - 1U) % sqDepth_)
+                             << " cqe_stream=" << reportInfo[idx].streamId
+                             << " expected_stream=" << streamId_ << " sq=" << sqId_);
                 retFlag = BM_ERROR;
             }
             if (reportInfo[idx].errorCode != 0) {
