@@ -38,7 +38,10 @@ public:
     // Standalone queue probe only. Each window must end with an explicit flush.
     void ConfigureProbe(uint32_t batch, bool cqe, bool trace, bool retryNoRes = false,
                         uint32_t headUpdateEvery = 0);
-    int SubmitProbe(const StreamTask &task, bool endWindow) noexcept;
+    int SubmitProbe(const StreamTask &task, bool endWindow, bool flushNow = false,
+                    uint32_t *outTaskId = nullptr) noexcept;
+    int WaitBlockTask(uint32_t taskId, uint32_t &cachedHead) noexcept;
+    uint32_t GetSqHeadCached() const { return sqHead_; }
     void Snapshot(const char *phase) const;
     int Synchronize(uint32_t task = UINT32_MAX) noexcept;
 

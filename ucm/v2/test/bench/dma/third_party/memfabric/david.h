@@ -18,7 +18,8 @@ extern thread_local size_t davidSends, davidQueries, davidCalls, davidReports, d
 extern thread_local double davidSendMs;
 static_assert(sizeof(RtDavidStarsMemcpySqeT) == 64);
 inline int SubmitDavid(HybmStream* hStream, void* destVA, const void* srcVA, size_t count,
-                       bool probe = false, bool endWindow = false)
+                       bool probe = false, bool endWindow = false, bool flushNow = false,
+                       uint32_t* outTaskId = nullptr)
 {
     StreamTask task{};
     task.type = STREAM_TASK_TYPE_DAVID_SDMA;
@@ -69,6 +70,7 @@ inline int SubmitDavid(HybmStream* hStream, void* destVA, const void* srcVA, siz
         static_cast<uint32_t>(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(destVA)) & 0x00000000FFFFFFFFU);
     sqe->u.strideMode0.dstAddrHigh = static_cast<uint32_t>(
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(destVA)) & 0xFFFFFFFF00000000U) >> UINT32_BIT_NUM);
-    return probe ? hStream->SubmitProbe(task, endWindow) : hStream->SubmitTasks(task);
+    return probe ? hStream->SubmitProbe(task, endWindow, flushNow, outTaskId)
+                 : hStream->SubmitTasks(task);
 }
 }  // namespace ock::mf

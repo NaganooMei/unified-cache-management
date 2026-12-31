@@ -31,8 +31,9 @@ struct Options {
 };
 
 struct Sample {
-    double convert = 0, send = 0, capacity = 0, inner = 0;
+    double convert = 0, send = 0, capacity = 0, inner = 0, innerCpu = 0, waitCpu = 0;
     size_t descriptors = 0, calls = 0, drains = 0, reports = 0, retries = 0;
+    size_t records = 0, eventQueries = 0, eventSyncs = 0;
     double wall = 0, wait = 0, cpu = 0, sort = 0;
     std::array<double, kLayers> layerMs{};
     size_t bytes = 0, ios = 0, copies = 0, launches = 0, uploads = 0, syncs = 0;
@@ -141,17 +142,28 @@ class Sweep : public Glm53Layout {
     std::vector<Group> groups_;
     uint64_t* targets_ = nullptr;
     Byte* tables_ = nullptr;
+    std::vector<size_t> groupTableOffset_;
+    std::vector<size_t> groupSlotStride_;
+    size_t totalTableEntries_ = 0;
+    std::vector<aclrtEvent> events_;
     std::vector<void*> dst_;
     const bool trace_ = std::getenv("GLM53_TRACE") != nullptr;
     const bool window_ = std::getenv("GLM53_WINDOW") != nullptr;
     const bool queueProbe_ = std::getenv("GLM53_QUEUE") != nullptr;
     const bool strict_ = std::getenv("GLM53_STRICT") != nullptr;
+    const bool timingV4_ = std::getenv("GLM53_TIMING_V4") != nullptr;
+    const bool perBlock_ = std::getenv("GLM53_PER_BLOCK") != nullptr;
     std::vector<Byte> reference_;
     Byte* source_ = nullptr;
 #ifdef SWEEP_DAVID
-    // One or more internal HybmStreams on the submitting thread (multi-SQ parallel scaling in v3).
+    // One or more internal HybmStreams on the submitting thread (multi-SQ parallel scaling in v3/v4).
     std::vector<std::unique_ptr<ock::mf::HybmStream>> sdmas_;
     std::vector<bool> activeSdma_;
+    struct DavidBlockTask {
+        size_t q;
+        uint32_t taskId;
+    };
+    std::vector<DavidBlockTask> waveTasks_;
     size_t expectedReports_ = 0;
     const int prefix_ = std::getenv("GLM53_PREFIX") ? std::stoi(std::getenv("GLM53_PREFIX")) : 0;
     const bool cqe_ = std::getenv("GLM53_CQE") != nullptr;
@@ -164,8 +176,19 @@ class Sweep : public Glm53Layout {
     const size_t davidQueues_ =
         std::getenv("GLM53_DAVID_QUEUES") ? std::stoul(std::getenv("GLM53_DAVID_QUEUES")) : 1U;
 
-    void SyncDavid()
+    void SyncDavid(Sample* s = nullptr)
     {
+        if (perBlock_ && !waveTasks_.empty()) {
+            std::array<uint32_t, 8> cachedHead{};
+            for (size_t q = 0; q < sdmas_.size(); ++q) {
+                if (activeSdma_[q]) { cachedHead[q] = sdmas_[q]->GetSqHeadCached(); }
+            }
+            for (const auto& bt : waveTasks_) {
+                ACL_CHECK(sdmas_[bt.q]->WaitBlockTask(bt.taskId, cachedHead[bt.q]));
+                if (s) { ++s->eventSyncs; }
+            }
+            waveTasks_.clear();
+        }
         for (size_t q = 0; q < sdmas_.size(); ++q) {
             if (!activeSdma_[q]) { continue; }
             if (queueProbe_ && trace_) { sdmas_[q]->Snapshot("before"); }
@@ -178,13 +201,51 @@ class Sweep : public Glm53Layout {
     void SubmitDavidGroup(const Group& g, Sample& s)
     {
         if (queueProbe_) {
-            const int limit = prefix_ ? prefix_ : blocks_ * kIO;
+            const int limit = prefix_ ? prefix_ : blocks_ * g.count;
             const size_t qCount = sdmas_.size();
+            if (perBlock_) {
+                const int maxBlocksPerSq = std::max(1, 1024 / g.count);
+                const int waveBlocks = std::min(blocks_, int(qCount) * maxBlocksPerSq);
+                for (int waveB = 0; waveB < blocks_; waveB += waveBlocks) {
+                    const int waveEnd = std::min(blocks_, waveB + waveBlocks);
+                    waveTasks_.clear();
+                    waveTasks_.reserve(size_t(waveEnd - waveB));
+                    std::fill(activeSdma_.begin(), activeSdma_.end(), false);
+                    for (int p = waveB; p < waveEnd; ++p) {
+                        const size_t q = size_t(p - waveB) % qCount;
+                        const bool endWave = (p + int(qCount) >= waveEnd);
+                        const int b = order_[p];
+                        const auto* baseIn = source_ + size_t(hostId_[b]) * kStride;
+                        uint32_t lastTaskId = 0U;
+                        for (int j = 0; j < g.count; ++j) {
+                            const auto& t = tensors_[g.first + j];
+                            const bool lastOfBlk = (j + 1 == g.count);
+                            const bool endWin = lastOfBlk && endWave;
+                            ACL_CHECK(ock::mf::SubmitDavid(
+                                sdmas_[q].get(), DisjointOutput(t, dstId_[b]), baseIn + t.packed,
+                                t.bytes, true, endWin, lastOfBlk, &lastTaskId));
+                        }
+                        activeSdma_[q] = true;
+                        waveTasks_.push_back({q, lastTaskId});
+                        if (endWave && cqe_) { ++expectedReports_; }
+                    }
+                    if (waveEnd < blocks_) {
+                        const double c0 = CpuMs();
+                        const auto begin = Clock::now();
+                        SyncDavid(&s);
+                        s.inner += Ms(begin);
+                        s.innerCpu += CpuMs() - c0;
+                        ++s.drains;
+                    }
+                }
+                s.queues = qCount;
+                return;
+            }
             if (qCount == 1U) {
                 activeSdma_[0] = limit > 0;
                 for (int n = 0; n < limit; ++n) {
-                    const auto& t = tensors_[n % kIO];
-                    const int b = n / kIO;
+                    const auto& t = tensors_[g.first + (n % g.count)];
+                    const int b = order_[n / g.count];
                     const auto* in = source_ + size_t(hostId_[b]) * kStride + t.packed;
                     // For the 2049 probe cross slot zero BEFORE the second sync.
                     const bool cut = prefix_ ? n + 1 == 1024 : (n + 1) % 1024 == 0;
@@ -193,9 +254,11 @@ class Sweep : public Glm53Layout {
                     ACL_CHECK(ock::mf::SubmitDavid(sdmas_[0].get(), DisjointOutput(t, dstId_[b]),
                                                    in, t.bytes, true, end));
                     if (end && n + 1 < limit) {
+                        const double c0 = CpuMs();
                         const auto begin = Clock::now();
-                        SyncDavid();
+                        SyncDavid(&s);
                         s.inner += Ms(begin);
+                        s.innerCpu += CpuMs() - c0;
                         ++s.drains;
                     }
                 }
@@ -215,8 +278,8 @@ class Sweep : public Glm53Layout {
                     activeSdma_[q] = true;
                     if (cqe_) { ++expectedReports_; }
                     for (int k = 0; k < cnt; ++k, ++cursor) {
-                        const auto& t = tensors_[cursor % kIO];
-                        const int b = cursor / kIO;
+                        const auto& t = tensors_[g.first + (cursor % g.count)];
+                        const int b = order_[cursor / g.count];
                         const auto* in = source_ + size_t(hostId_[b]) * kStride + t.packed;
                         const bool end = (k + 1 == cnt);
                         ACL_CHECK(ock::mf::SubmitDavid(sdmas_[q].get(),
@@ -225,9 +288,11 @@ class Sweep : public Glm53Layout {
                     }
                 }
                 if (waveStart + waveOps < limit) {
+                    const double c0 = CpuMs();
                     const auto begin = Clock::now();
-                    SyncDavid();
+                    SyncDavid(&s);
                     s.inner += Ms(begin);
+                    s.innerCpu += CpuMs() - c0;
                     ++s.drains;
                 }
             }
@@ -296,6 +361,45 @@ class Sweep : public Glm53Layout {
     // invariant source addresses. The logical pairing is sorted every round.
     void SetUpTables()
     {
+        if (perBlock_) {
+            groupTableOffset_.clear();
+            groupSlotStride_.clear();
+            totalTableEntries_ = 0;
+            for (const auto& g : groups_) {
+                // Pad each block's table slice to 4 uint64s (32 B targets / 64 B sources)
+                // so every per-block kernel launch gets 32B/64B-aligned GM buffers.
+                const size_t stride = size_t((g.count + 3) / 4) * 4U;
+                groupTableOffset_.push_back(totalTableEntries_);
+                groupSlotStride_.push_back(stride);
+                totalTableEntries_ += size_t(blocks_) * stride;
+            }
+            const size_t bytes = sizeof(uint64_t) * totalTableEntries_;
+            void* host = nullptr;
+            ACL_CHECK(aclrtMallocHost(&host, bytes));
+            targets_ = static_cast<uint64_t*>(host);
+            void* device = nullptr;
+            ACL_CHECK(aclrtMalloc(&device, 3 * bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+            tables_ = static_cast<Byte*>(device);
+            std::vector<uint64_t> src(2 * totalTableEntries_, 0ULL);
+            for (size_t gi = 0; gi < groups_.size(); ++gi) {
+                const auto& g = groups_[gi];
+                const size_t baseOff = groupTableOffset_[gi];
+                const size_t stride = groupSlotStride_[gi];
+                for (int p = 0; p < blocks_; ++p) {
+                    const auto base = reinterpret_cast<uint64_t>(source_) +
+                                      size_t(opt_.sorted ? p : hostId_[p]) * kStride;
+                    const size_t entryBase = baseOff + size_t(p) * stride;
+                    for (int j = 0; j < g.count; ++j) {
+                        const auto& t = tensors_[g.first + j];
+                        src[2 * (entryBase + j)] = base + t.packed;
+                        src[2 * (entryBase + j) + 1] = t.bytes;
+                    }
+                }
+            }
+            ACL_CHECK(
+                aclrtMemcpy(tables_, 2 * bytes, src.data(), 2 * bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+            return;
+        }
         const size_t bytes = sizeof(uint64_t) * kIO * blocks_;
         void* host = nullptr;
         ACL_CHECK(aclrtMallocHost(&host, bytes));
@@ -321,9 +425,10 @@ class Sweep : public Glm53Layout {
             aclrtMemcpy(tables_, 2 * bytes, src.data(), 2 * bytes, ACL_MEMCPY_HOST_TO_DEVICE));
     }
 
-    void Submit(const Group& g, Sample& s)
+    void Submit(const Group& g, int groupIdx, Sample& s)
     {
         [[maybe_unused]] const int lanes = opt_.streams;
+        (void)groupIdx;
 #ifdef SWEEP_DAVID
         SubmitDavidGroup(g, s);
 #elif defined(SWEEP_HAL)
@@ -373,30 +478,58 @@ class Sweep : public Glm53Layout {
             }
         }
 #elif defined(SWEEP_KERNEL)
-        const size_t per = (blocks_ / lanes) * g.count;
-        const size_t start = size_t(g.first) * blocks_;
-        auto* dst = tables_ + 2 * sizeof(uint64_t) * kIO * blocks_;
-        for (int p = 0; p < blocks_; ++p) {
-            const int id = dstId_[order_[p]];
-            const size_t row = start + (p % lanes) * per + (p / lanes) * g.count;
-            for (int j = 0; j < g.count; ++j) {
-                targets_[row + j] =
-                    reinterpret_cast<uint64_t>(DisjointOutput(tensors_[g.first + j], id));
+        if (perBlock_) {
+            auto* dst = tables_ + 2 * sizeof(uint64_t) * totalTableEntries_;
+            const size_t baseOff = groupTableOffset_[groupIdx];
+            const size_t stride = groupSlotStride_[groupIdx];
+            const uint32_t dim = static_cast<uint32_t>(std::min(opt_.dim, g.count));
+            for (int p = 0; p < blocks_; ++p) {
+                const int l = p % lanes;
+                const int id = dstId_[order_[p]];
+                const size_t entryBase = baseOff + size_t(p) * stride;
+                for (int j = 0; j < g.count; ++j) {
+                    targets_[entryBase + j] =
+                        reinterpret_cast<uint64_t>(DisjointOutput(tensors_[g.first + j], id));
+                }
+                ACL_CHECK(aclrtMemcpyAsync(dst + entryBase * 8, size_t(g.count) * 8,
+                                           targets_ + entryBase, size_t(g.count) * 8,
+                                           ACL_MEMCPY_HOST_TO_DEVICE, streams_[l]));
+                ++s.uploads;
+                LaunchSweep(streams_[l], tables_ + 16 * entryBase, dst + 8 * entryBase,
+                            static_cast<uint32_t>(g.count), dim);
+                ACL_CHECK(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
+                ++s.launches;
+                ACL_CHECK(aclrtRecordEvent(events_[p], streams_[l]));
+                ++s.records;
+            }
+        } else {
+            const size_t per = (blocks_ / lanes) * g.count;
+            const size_t start = size_t(g.first) * blocks_;
+            auto* dst = tables_ + 2 * sizeof(uint64_t) * kIO * blocks_;
+            for (int p = 0; p < blocks_; ++p) {
+                const int id = dstId_[order_[p]];
+                const size_t row = start + (p % lanes) * per + (p / lanes) * g.count;
+                for (int j = 0; j < g.count; ++j) {
+                    targets_[row + j] =
+                        reinterpret_cast<uint64_t>(DisjointOutput(tensors_[g.first + j], id));
+                }
+            }
+            for (int l = 0; l < lanes; ++l) {
+                const size_t off = start + l * per;
+                ACL_CHECK(aclrtMemcpyAsync(dst + off * 8, per * 8, targets_ + off, per * 8,
+                                           ACL_MEMCPY_HOST_TO_DEVICE, streams_[l]));
+                ++s.uploads;
+            }
+            for (int l = 0; l < lanes; ++l) {
+                const size_t off = start + l * per;
+                LaunchSweep(streams_[l], tables_ + 16 * off, dst + 8 * off, per, opt_.dim);
+                ACL_CHECK(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
+                ++s.launches;
             }
         }
-        for (int l = 0; l < lanes; ++l) {
-            const size_t off = start + l * per;
-            ACL_CHECK(aclrtMemcpyAsync(dst + off * 8, per * 8, targets_ + off, per * 8,
-                                       ACL_MEMCPY_HOST_TO_DEVICE, streams_[l]));
-            ++s.uploads;
-        }
-        for (int l = 0; l < lanes; ++l) {
-            const size_t off = start + l * per;
-            LaunchSweep(streams_[l], tables_ + 16 * off, dst + 8 * off, per, opt_.dim);
-            ACL_CHECK(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
-            ++s.launches;
-        }
+        (void)groupIdx;
 #else
+        (void)groupIdx;
         if (isPacked_) {
             for (int p = 0; p < blocks_; ++p) {
                 const int b = order_[p];
@@ -421,6 +554,10 @@ class Sweep : public Glm53Layout {
                                                t.bytes, direction, streams_[p % lanes]));
                     ++s.copies;
                 }
+                if (perBlock_) {
+                    ACL_CHECK(aclrtRecordEvent(events_[p], streams_[p % lanes]));
+                    ++s.records;
+                }
             }
         }
 #endif
@@ -432,7 +569,7 @@ class Sweep : public Glm53Layout {
     {
         ++s.drains;
 #ifdef SWEEP_DAVID
-        SyncDavid();
+        SyncDavid(&s);
 #elif defined(SWEEP_HAL)
         auto deadline = Clock::now() + std::chrono::seconds(30);
         for (;;) {
@@ -445,9 +582,23 @@ class Sweep : public Glm53Layout {
             }
         }
 #else
-        for (int j = 0; j < opt_.streams; ++j) {
-            ACL_CHECK(aclrtSynchronizeStream(streams_[j]));
-            ++s.syncs;
+        if (perBlock_) {
+            for (int p = 0; p < blocks_; ++p) {
+                aclrtEventRecordedStatus state = ACL_EVENT_RECORDED_STATUS_NOT_READY;
+                for (;;) {
+                    ++s.eventQueries;
+                    ACL_CHECK(aclrtQueryEventStatus(events_[p], &state));
+                    if (state != ACL_EVENT_RECORDED_STATUS_NOT_READY) { break; }
+                    std::this_thread::yield();
+                }
+                ACL_CHECK(aclrtSynchronizeEvent(events_[p]));
+                ++s.eventSyncs;
+            }
+        } else {
+            for (int j = 0; j < opt_.streams; ++j) {
+                ACL_CHECK(aclrtSynchronizeStream(streams_[j]));
+                ++s.syncs;
+            }
         }
 #endif
     }
@@ -483,11 +634,14 @@ class Sweep : public Glm53Layout {
         int layer = 0;
         auto begin = Clock::now();
         for (const auto& g : groups_) {
-            Submit(g, s);
+            Submit(g, layer, s);
             const auto submitted = Clock::now();
+            const double waitCpu0 = CpuMs();
             Drain(s);
+            const double waitCpu1 = CpuMs();
             const auto drained = Clock::now();
             s.wait += std::chrono::duration<double, std::milli>(drained - submitted).count();
+            s.waitCpu += waitCpu1 - waitCpu0;
             s.layerMs[layer++] = std::chrono::duration<double, std::milli>(drained - begin).count();
             begin = drained;
         }
@@ -539,9 +693,15 @@ public:
     void Run(Byte* imported = nullptr, uint32_t key = 1)
     {
         if (queueProbe_) {
-            if (!window_ || !strict_ || opt_.mode != "whole" || opt_.sorted || blocks_ != 512 ||
+            const bool modeOk = timingV4_ ? (opt_.mode == "whole" || opt_.mode == "layer")
+                                          : (opt_.mode == "whole");
+            if (!window_ || !strict_ || !modeOk || opt_.sorted || blocks_ != 512 ||
                 opt_.mem != "2m-both") { throw std::invalid_argument("invalid queue probe"); }
             std::printf("queue_probe=%s\n", std::getenv("GLM53_QUEUE"));
+        }
+        if (timingV4_) {
+            std::printf("v4_config mode=%s per_block=%d engine=%s\n", opt_.mode.c_str(),
+                        int(perBlock_), opt_.engine.c_str());
         }
         const auto start = Clock::now();
 #ifdef SWEEP_KERNEL
@@ -609,6 +769,10 @@ public:
         ops_.reserve(blocks_ * kIO);
 #else
         for (int j = 0; j < opt_.streams; ++j) { ACL_CHECK(aclrtCreateStream(&streams_[j])); }
+        if (perBlock_) {
+            events_.resize(size_t(blocks_), nullptr);
+            for (int p = 0; p < blocks_; ++p) { ACL_CHECK(aclrtCreateEvent(&events_[p])); }
+        }
 #ifdef SWEEP_KERNEL
         SetUpTables();
 #endif
@@ -670,6 +834,22 @@ public:
                 std::printf("david_retries=%d,%zu\n", i, s.retries);
 #endif
             }
+            if (timingV4_) {
+                const double totalWaitWall = s.wait + s.inner;
+                const double submitWall = s.wall - totalWaitWall;
+                const double totalWaitCpu = s.waitCpu + s.innerCpu;
+                const double submitCpu = s.cpu - totalWaitCpu;
+                const size_t queries =
+#ifdef SWEEP_DAVID
+                    s.polls;
+#else
+                    s.eventQueries;
+#endif
+                std::printf(
+                    "timing_v4=%d,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%zu,%zu,%zu,%.9f,%.9f\n",
+                    i, s.wall, submitWall, totalWaitWall, submitCpu, totalWaitCpu, s.cpu,
+                    s.records, queries, s.eventSyncs, s.inner, s.innerCpu);
+            }
             if (opt_.mode == "layer") {
                 for (int l = 0; l < kLayers; ++l) {
                     std::printf("layer_ms=%d,%d,%d,%.9f\n", i, l, groups_[l].count, s.layerMs[l]);
@@ -692,6 +872,9 @@ public:
         ubPool_.reset();
         hal_.Finalize();
 #endif
+        for (auto ev : events_) {
+            if (ev) { aclrtDestroyEvent(ev); }
+        }
         for (auto stream : streams_) {
             if (stream) {
                 aclrtSynchronizeStream(stream);

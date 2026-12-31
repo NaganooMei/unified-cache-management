@@ -361,22 +361,26 @@ void HybmStream::ConfigureProbe(uint32_t batch, bool cqe, bool trace, bool retry
     Snapshot("init");
 }
 
-int HybmStream::SubmitProbe(const StreamTask &task, bool endWindow) noexcept
+int HybmStream::SubmitProbe(const StreamTask &task, bool endWindow, bool flushNow,
+                            uint32_t *outTaskId) noexcept
 {
     // The surrounding StreamTask includes a type tag. Only the 64-byte SQEs
     // are contiguous in the send buffer. Never span the ring boundary.
     if (!inited_ || !batch_ || sqTail_ + buffered_ >= sqDepth_) { return BM_ERROR; }
     const uint32_t id = sqTail_ + buffered_;
     if ((id + 1U) % sqDepth_ == sqHead_) { return BM_ERROR; }
+    if (outTaskId != nullptr) { *outTaskId = id; }
     auto &slot = descriptors_[id].davidMemcpySqe;
     slot = task.sqe.davidMemcpySqe;
     slot.header.taskId = static_cast<uint16_t>(id);
     slot.header.wrCqe = (requireCqe_ && endWindow) ? 1U : 0U;
     ++allocSeq_;
     slot.header.headUpdate =
-        (headUpdateEvery_ && ((allocSeq_ % headUpdateEvery_) == 0U || endWindow)) ? 1U : 0U;
+        (headUpdateEvery_ && ((allocSeq_ % headUpdateEvery_) == 0U || endWindow || flushNow))
+            ? 1U
+            : 0U;
     ++buffered_;
-    if (buffered_ < batch_ && !endWindow && id + 1U < sqDepth_) { return BM_OK; }
+    if (buffered_ < batch_ && !endWindow && !flushNow && id + 1U < sqDepth_) { return BM_OK; }
 
     halTaskSendInfo info{};
     info.type = DRV_NORMAL_TYPE;
@@ -627,6 +631,34 @@ int HybmStream::Synchronize(uint32_t task) noexcept
         return BM_TIMEOUT;
     }
     return ret;
+}
+
+int HybmStream::WaitBlockTask(uint32_t taskId, uint32_t &cachedHead) noexcept
+{
+    BM_ASSERT_LOG_AND_RETURN(inited_, "stream not init!", BM_NOT_INITIALIZED);
+    if (buffered_) { return BM_INVALID_PARAM; }
+    auto inRange = [&](uint32_t head) -> bool {
+        return (head <= sqTail_) ? (taskId >= head && taskId < sqTail_)
+                                 : (taskId >= head || taskId < sqTail_);
+    };
+    const int MAX_RETRY = 100000;
+    int retry = 0;
+    while (cachedHead != sqTail_ && inRange(cachedHead) && retry < MAX_RETRY) {
+        uint32_t head = UINT16_MAX;
+        const int32_t ret = GetSqHead(head);
+        BM_ASSERT_LOG_AND_RETURN(ret == 0, "GetSqHead failed! ret:" << ret, ret);
+        BM_ASSERT_LOG_AND_RETURN(head < sqDepth_, "GetSqHead invalid! head:" << head, BM_ERROR);
+        cachedHead = head;
+        if (!inRange(cachedHead)) { break; }
+        ++retry;
+        usleep(1U);
+    }
+    if (retry >= MAX_RETRY && cachedHead != sqTail_ && inRange(cachedHead)) {
+        BM_LOG_ERROR("david_block_timeout task=" << taskId << " hw_head=" << cachedHead
+                     << " tail=" << sqTail_ << " sq=" << sqId_);
+        return BM_TIMEOUT;
+    }
+    return BM_OK;
 }
 } // namespace mf
 } // namespace ock

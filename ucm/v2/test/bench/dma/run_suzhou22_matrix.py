@@ -68,6 +68,7 @@ def main():
     p.add_argument("--queues", action="store_true", help="only UB DMA and David queues on 2 MiB pages")
     p.add_argument("--dma-v2", action="store_true", help="Topic A (David A1/A2/A3) + Topic B (UB DMA CQE + MT)")
     p.add_argument("--dma-v3", action="store_true", help="Topic A (David A3 multi-SQ 1/2/4/8) + Topic B (UB 64blk MT 1/4/8)")
+    p.add_argument("--ultimate", action="store_true", help="Ultimate 7x2 symmetric Whole+Layerwise suite with unified v4 timing")
     p.add_argument("--peer-device", type=int)
     p.add_argument("--io-dir", default="/mnt/fs_ucm")
     p.add_argument("--set-env", default="/usr/local/Ascend/cann-9.3.0.P257/set_env.sh")
@@ -79,11 +80,13 @@ def main():
         or (a.peer_device is not None and a.peer_device <= 0)
     ):
         p.error("use --temporary-4g, an absolute container path and a peer distinct from device 0")
-    if sum(bool(x) for x in (a.queues, a.dma_v2, a.dma_v3)) > 1:
-        p.error("--queues, --dma-v2 and --dma-v3 are mutually exclusive")
-    if (a.queues or a.dma_v2 or a.dma_v3) and a.peer_device is not None:
-        p.error("queue experiments are single-device")
-    if a.dma_v3:
+    if sum(bool(x) for x in (a.queues, a.dma_v2, a.dma_v3, a.ultimate)) > 1:
+        p.error("--queues, --dma-v2, --dma-v3 and --ultimate are mutually exclusive")
+    if (a.queues or a.dma_v2 or a.dma_v3 or a.ultimate) and a.peer_device is not None:
+        p.error("single-device suite does not accept --peer-device")
+    if a.ultimate:
+        script = SCRIPT.replace("followup", "ultimate")
+    elif a.dma_v3:
         script = SCRIPT.replace("followup", "dma_v3")
     elif a.dma_v2:
         script = SCRIPT.replace("followup", "dma_v2")
@@ -98,7 +101,7 @@ def main():
         check=True,
     )
     args = ["python3", "-u", script]
-    if not (a.queues or a.dma_v2 or a.dma_v3):
+    if not (a.queues or a.dma_v2 or a.dma_v3 or a.ultimate):
         args += ["--suite", "matrix", "--device", "0", "--cpu", "288", "--numa-node", "3", "--io-dir", a.io_dir]
     if a.peer_device is not None:
         args += ["--peer-device", str(a.peer_device)]
