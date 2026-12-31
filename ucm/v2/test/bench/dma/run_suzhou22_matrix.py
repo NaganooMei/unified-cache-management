@@ -65,6 +65,7 @@ def temporary_pool(pool=POOL, writer=set_count):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("workdir", help="absolute checkout path inside lzx-a5-staging-22")
+    p.add_argument("--queues", action="store_true", help="only UB DMA and David queues on 2 MiB pages")
     p.add_argument("--peer-device", type=int)
     p.add_argument("--io-dir", default="/mnt/fs_ucm")
     p.add_argument("--set-env", default="/usr/local/Ascend/cann-9.3.0.P257/set_env.sh")
@@ -76,27 +77,18 @@ def main():
         or (a.peer_device is not None and a.peer_device <= 0)
     ):
         p.error("use --temporary-4g, an absolute container path and a peer distinct from device 0")
+    if a.queues and a.peer_device is not None:
+        p.error("queue experiments are single-device")
+    script = SCRIPT.replace("followup", "queues") if a.queues else SCRIPT
     cmd = ["docker", "exec", "-w", a.workdir, CONTAINER]
     subprocess.run(
         cmd
-        + ["bash", "-c", 'test -r "$1" && test -r "$2" && git rev-parse HEAD', "check", a.set_env, SCRIPT],
+        + ["bash", "-c", 'test -r "$1" && test -r "$2" && git rev-parse HEAD', "check", a.set_env, script],
         check=True,
     )
-    args = [
-        "python3",
-        "-u",
-        SCRIPT,
-        "--suite",
-        "matrix",
-        "--device",
-        "0",
-        "--cpu",
-        "288",
-        "--numa-node",
-        "3",
-        "--io-dir",
-        a.io_dir,
-    ]
+    args = ["python3", "-u", script]
+    if not a.queues:
+        args += ["--suite", "matrix", "--device", "0", "--cpu", "288", "--numa-node", "3", "--io-dir", a.io_dir]
     if a.peer_device is not None:
         args += ["--peer-device", str(a.peer_device)]
 

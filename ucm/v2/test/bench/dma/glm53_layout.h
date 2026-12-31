@@ -176,7 +176,7 @@ protected:
                               static_cast<size_t>(blocks_) * kPayload));
     }
 
-    void Verify()
+    void Verify(size_t prefix = SIZE_MAX)
     {
         std::vector<int> inverse(blocks_);
         for (int b = 0; b < blocks_; ++b) { inverse[dstId_[b]] = b; }
@@ -195,13 +195,16 @@ protected:
             return;
         }
 
+        std::vector<Byte> untouched;
+        if (prefix != SIZE_MAX) { untouched.assign(kAttention, 0xa5); }
         std::vector<Byte> scratch(kAttention * static_cast<size_t>(blocks_));
         for (const auto& t : tensors_) {
             ACL_CHECK(aclrtMemcpy(scratch.data(), scratch.size(), DisjointOutput(t, 0),
                                   static_cast<size_t>(blocks_) * t.bytes,
                                   ACL_MEMCPY_DEVICE_TO_HOST));
             for (int id = 0; id < blocks_; ++id) {
-                const Byte* expected = Input(inverse[id]) + t.packed;
+                const size_t op = size_t(inverse[id]) * kIO + (&t - tensors_.data());
+                const Byte* expected = op < prefix ? Input(inverse[id]) + t.packed : untouched.data();
                 if (std::memcmp(expected, scratch.data() + static_cast<size_t>(id) * t.bytes,
                                 t.bytes) != 0) {
                     const auto* actual = scratch.data() + static_cast<size_t>(id) * t.bytes;
@@ -211,8 +214,8 @@ protected:
                     const size_t ti = &t - tensors_.data();
                     const int slot = hostId_[inverse[id]];
                     std::fprintf(stderr, "first_mismatch logical=%d host_slot=%d dst=%d tensor=%zu "
-                                 "sorted_op=%zu byte=%zu expected=%u actual=%u\n", inverse[id],
-                                 slot, id, ti, size_t(slot) * kIO + ti, off,
+                                 "logical_op=%zu global_host_op=%zu byte=%zu expected=%u actual=%u\n",
+                                 inverse[id], slot, id, ti, op, size_t(slot) * kIO + ti, off,
                                  unsigned(expected[off]), unsigned(actual[off]));
                     throw std::runtime_error("verification failed at dst block " +
                                              std::to_string(id) + " tensor offset " +

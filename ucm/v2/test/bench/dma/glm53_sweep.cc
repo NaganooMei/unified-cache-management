@@ -9,7 +9,8 @@
 #elif defined(SWEEP_HAL)
 #include "third_party/mooncake/ubdma_copy.h"
 namespace mooncake {
-extern thread_local size_t conversions, doorbells;
+extern thread_local size_t conversions, doorbells, totalWqes;
+extern thread_local double convertMs, sendMs, capacityMs;
 }
 #elif defined(SWEEP_KERNEL)
 extern "C" void LaunchSweep(void*, uint8_t*, uint8_t*, uint32_t, uint32_t);
@@ -23,6 +24,8 @@ struct Options {
 };
 
 struct Sample {
+    double convert = 0, send = 0, capacity = 0, inner = 0;
+    size_t descriptors = 0, calls = 0, drains = 0, reports = 0;
     double wall = 0, wait = 0, cpu = 0, sort = 0;
     std::array<double, kLayers> layerMs{};
     size_t bytes = 0, ios = 0, copies = 0, launches = 0, uploads = 0, syncs = 0;
@@ -49,15 +52,47 @@ class Sweep : public Glm53Layout {
     std::vector<void*> dst_;
     const bool trace_ = std::getenv("GLM53_TRACE") != nullptr;
     const bool window_ = std::getenv("GLM53_WINDOW") != nullptr;
+    const bool queueProbe_ = std::getenv("GLM53_QUEUE") != nullptr;
     const bool strict_ = std::getenv("GLM53_STRICT") != nullptr;
     std::vector<Byte> reference_;
     Byte* source_ = nullptr;
 #ifdef SWEEP_DAVID
     // One internal HybmStream per submitting thread, as in MemFabric.
     std::unique_ptr<ock::mf::HybmStream> sdma_;
+    const int prefix_ = std::getenv("GLM53_PREFIX") ? std::stoi(std::getenv("GLM53_PREFIX")) : 0;
+    const bool cqe_ = std::getenv("GLM53_CQE") != nullptr;
+
+    void SyncDavid()
+    {
+        if (queueProbe_ && trace_) { sdma_->Snapshot("before"); }
+        const auto rc = sdma_->Synchronize();
+        if (queueProbe_ && (trace_ || rc)) { sdma_->Snapshot(rc ? "error" : "after"); }
+        ACL_CHECK(rc);
+    }
 
     void SubmitDavidGroup(const Group& g, Sample& s)
     {
+        if (queueProbe_) {
+            const int limit = prefix_ ? prefix_ : blocks_ * kIO;
+            for (int n = 0; n < limit; ++n) {
+                const auto& t = tensors_[n % kIO];
+                const int b = n / kIO;
+                const auto* in = source_ + size_t(hostId_[b]) * kStride + t.packed;
+                // For the 2049 probe cross slot zero BEFORE the second sync.
+                const bool cut = prefix_ ? n + 1 == 1024 : (n + 1) % 1024 == 0;
+                const bool end = cut || n + 1 == limit;
+                ACL_CHECK(ock::mf::SubmitDavid(sdma_.get(), DisjointOutput(t, dstId_[b]), in,
+                                               t.bytes, true, end));
+                if (end && n + 1 < limit) {
+                    const auto begin = Clock::now();
+                    SyncDavid();
+                    s.inner += Ms(begin);
+                    ++s.drains;
+                }
+            }
+            s.queues = 1;
+            return;
+        }
         auto* base = source_;
         uintptr_t src = 0, dst = 0;
         size_t len = 0;
@@ -91,6 +126,7 @@ class Sweep : public Glm53Layout {
         s.queues = 1;
     }
 #elif defined(SWEEP_HAL)
+    const size_t windowIO_ = queueProbe_ ? std::stoul(std::getenv("GLM53_QUEUE")) : kIO;
     mooncake::UbDmaCopyEngine hal_;
     std::vector<mooncake::UbDmaCopyOp> ops_;
     std::vector<mooncake::UbDmaSlotTarget> tickets_;
@@ -156,6 +192,9 @@ class Sweep : public Glm53Layout {
         }
         // An independent bounded variant uses the same UB DMA engine and polling.
         auto send = [&](auto& ops) {
+            if (queueProbe_ && trace_) {
+                std::fprintf(stderr, "ub_window=%zu ios=%zu\n", s.drains, ops.size());
+            }
             tickets_.clear();
             const auto rc = hal_.Submit(true, ops, {}, tickets_);
             if (rc == UbDmaSubmitResult::kFallbackAcl) {
@@ -166,13 +205,17 @@ class Sweep : public Glm53Layout {
             }
             s.queues = std::max(s.queues, tickets_.size());
         };
-        if (!window_) {
+        if (!window_ || (queueProbe_ && windowIO_ >= ops_.size())) {
             send(ops_);
         } else {
             std::vector<UbDmaCopyOp> chunk;
-            for (size_t i = 0; i < ops_.size(); i += kIO) {
-                if (i) { Drain(s); }
-                chunk.assign(ops_.begin() + i, ops_.begin() + std::min(i + kIO, ops_.size()));
+            for (size_t i = 0; i < ops_.size(); i += windowIO_) {
+                if (i) {
+                    const auto begin = Clock::now();
+                    Drain(s);
+                    s.inner += Ms(begin);
+                }
+                chunk.assign(ops_.begin() + i, ops_.begin() + std::min(i + windowIO_, ops_.size()));
                 send(chunk);
             }
         }
@@ -234,8 +277,9 @@ class Sweep : public Glm53Layout {
 
     void Drain(Sample& s)
     {
+        ++s.drains;
 #ifdef SWEEP_DAVID
-        ACL_CHECK(sdma_->Synchronize());
+        SyncDavid();
 #elif defined(SWEEP_HAL)
         auto deadline = Clock::now() + std::chrono::seconds(30);
         for (;;) {
@@ -263,8 +307,11 @@ class Sweep : public Glm53Layout {
         Sample s;
 #ifdef SWEEP_DAVID
         ock::mf::davidSends = ock::mf::davidQueries = 0;
+        ock::mf::davidCalls = ock::mf::davidReports = 0;
+        ock::mf::davidSendMs = 0;
 #elif defined(SWEEP_HAL)
-        mooncake::conversions = mooncake::doorbells = 0;
+        mooncake::conversions = mooncake::doorbells = mooncake::totalWqes = 0;
+        mooncake::convertMs = mooncake::sendMs = mooncake::capacityMs = 0;
 #endif
         const double cpu = CpuMs();
         const auto start = Clock::now();
@@ -289,8 +336,21 @@ class Sweep : public Glm53Layout {
 #ifdef SWEEP_DAVID
         s.sends = ock::mf::davidSends;
         s.polls = ock::mf::davidQueries;
+        s.descriptors = s.sends;
+        s.send = ock::mf::davidSendMs;
+        s.calls = ock::mf::davidCalls;
+        s.reports = ock::mf::davidReports;
+        if (queueProbe_ && (s.sends != (prefix_ ? size_t(prefix_) : s.ios) ||
+                            (cqe_ && s.reports != s.drains))) {
+            throw std::runtime_error("David SQE/CQE count mismatch");
+        }
         if (!s.sends || !s.polls) { throw std::runtime_error("no David submissions or queries"); }
 #elif defined(SWEEP_HAL)
+        s.convert = mooncake::convertMs;
+        s.send = mooncake::sendMs;
+        s.capacity = mooncake::capacityMs;
+        s.descriptors = mooncake::totalWqes;
+        s.calls = mooncake::doorbells;
         s.converts = mooncake::conversions;
         s.sends = mooncake::doorbells;
         if (!s.sends || !s.converts) { throw std::runtime_error("no hardware submission"); }
@@ -310,6 +370,11 @@ public:
 
     void Run(Byte* imported = nullptr, uint32_t key = 1)
     {
+        if (queueProbe_) {
+            if (!window_ || !strict_ || opt_.mode != "whole" || opt_.sorted || blocks_ != 512 ||
+                opt_.mem != "2m-both") { throw std::invalid_argument("invalid queue probe"); }
+            std::printf("queue_probe=%s\n", std::getenv("GLM53_QUEUE"));
+        }
         const auto start = Clock::now();
 #ifdef SWEEP_KERNEL
         aclrtHostMemMapCapability cap = ACL_RT_HOST_MEM_MAP_NOT_SUPPORTED;
@@ -332,15 +397,22 @@ public:
         }
         ACL_CHECK(aclrtMalloc(&output_, size_t(blocks_) * kPayload, ACL_MEM_MALLOC_HUGE_FIRST));
 #ifdef SWEEP_DAVID
+        if (prefix_ && (!queueProbe_ || prefix_ < 1 || prefix_ > 2049 || prefix_ > blocks_ * kIO)) {
+            throw std::invalid_argument("invalid David prefix");
+        }
         MfHal::LoadStream();
         sdma_ = std::make_unique<ock::mf::HybmStream>(LogicDevice(opt_.device), 0, 0);
         ACL_CHECK(sdma_->Initialize());
+        if (queueProbe_) {
+            sdma_->ConfigureProbe(std::stoi(std::getenv("GLM53_QUEUE")), cqe_, trace_);
+        }
         std::printf("david_sdma=1 stream_id=%u sqe_type=%u\n", sdma_->GetId(),
                     unsigned(ock::mf::RT_STARS_SQE_TYPE_SDMA));
 #elif defined(SWEEP_HAL)
         if (!hal_.IsEnabledForCurrentSoc() || !hal_.Initialize(opt_.device, 30000)) {
             throw std::runtime_error("HAL unavailable: check Ascend950, symbols and UB link");
         }
+        if (!windowIO_ || windowIO_ > size_t(blocks_) * kIO) { throw std::invalid_argument("window"); }
         ops_.reserve(blocks_ * kIO);
 #else
         for (int j = 0; j < opt_.streams; ++j) { ACL_CHECK(aclrtCreateStream(&streams_[j])); }
@@ -352,28 +424,40 @@ public:
         std::printf("preflight blocks=%d window=%d strict=%d trace=%d\n", blocks_,
                     window_, strict_, trace_);
         Seed(key);
-        Round(53);
-        try {
-            Verify();
-        } catch (const std::exception&) {
-#ifdef SWEEP_HAL
-            // A late match still fails the case. Never include a grace period in bandwidth.
-            if (trace_) {
-                usleep(100000);
-                try {
-                    Verify();
-                    std::fprintf(stderr, "ub_delayed_match=1 after_ms=100\n");
-                } catch (const std::exception&) {
-                    std::fprintf(stderr, "ub_delayed_match=0 after_ms=100\n");
-                }
-            }
-#endif
-            throw;
+        [[maybe_unused]] const auto preflight = Round(53);
+#ifdef SWEEP_DAVID
+        if (prefix_) {
+            Verify(prefix_);
+            std::printf("prefix_verified=%d calls=%zu drains=%zu reports=%zu\n",
+                        prefix_, preflight.calls, preflight.drains, preflight.reports);
+            return;
         }
+#endif
+        auto verifyRound = [&] {
+            try {
+                Verify();
+            } catch (const std::exception&) {
+#ifdef SWEEP_HAL
+                // No new submissions. A late match remains a failed case.
+                if (trace_ || queueProbe_) {
+                    usleep(100000);
+                    try {
+                        Verify();
+                        std::fprintf(stderr, "ub_delayed_match=1 after_ms=100\n");
+                    } catch (const std::exception&) {
+                        std::fprintf(stderr, "ub_delayed_match=0 after_ms=100\n");
+                    }
+                }
+#endif
+                throw;
+            }
+        };
+        verifyRound();
         std::printf("preflight=ok\n");
         for (int i = 0; i < opt_.warmup; ++i) {
+            if (queueProbe_) { Seed(key + 100 + i); }
             Round(100u + i);
-            if (strict_) { Verify(); }
+            if (strict_) { verifyRound(); }
         }
         Seed(imported ? key : key + 1);
         std::vector<Sample> samples(opt_.rounds);
@@ -381,10 +465,15 @@ public:
             if (trace_) { std::printf("formal=%d\n", i); }
             if (strict_ && !imported) { Seed(key + 2 + i); }
             samples[i] = Round(1000003u * opt_.repeat + i);
-            if (strict_ || i + 1 == opt_.rounds) { Verify(); }
+            if (strict_ || i + 1 == opt_.rounds) { verifyRound(); }
         }
         for (int i = 0; i < opt_.rounds; ++i) {
             const auto& s = samples[i];
+            if (queueProbe_) {
+                std::printf("queue_sample=%d,%.9f,%.9f,%.9f,%.9f,%zu,%zu,%zu,%zu\n",
+                            i, s.convert, s.send, s.capacity, s.inner, s.descriptors, s.calls,
+                            s.drains, s.reports);
+            }
             if (opt_.mode == "layer") {
                 for (int l = 0; l < kLayers; ++l) {
                     std::printf("layer_ms=%d,%d,%d,%.9f\n", i, l, groups_[l].count, s.layerMs[l]);

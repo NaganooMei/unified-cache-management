@@ -16,6 +16,8 @@
 #include <unistd.h>
 #include <iostream>
 #include <cstdlib>
+#include <chrono>
+#include <stdexcept>
 
 #define BM_LOG_INFO(x) do { std::clog << x << std::endl; } while (0)
 #define BM_LOG_ERROR(x) BM_LOG_INFO(x)
@@ -28,7 +30,9 @@ namespace mf {
 constexpr uint32_t UN40 = 40;
 constexpr int BM_OK = 0, BM_ERROR = -1, BM_NOT_INITIALIZED = -2;
 constexpr int BM_DL_FUNCTION_FAILED = -3, BM_TIMEOUT = -4, BM_INVALID_PARAM = -5;
-thread_local size_t davidSends = 0, davidQueries = 0;
+thread_local size_t davidSends = 0, davidQueries = 0, davidCalls = 0, davidReports = 0;
+thread_local double davidSendMs = 0;
+using ProbeClock = std::chrono::steady_clock;
 
 HybmStream::HybmStream(uint32_t deviceId, uint32_t prio, uint32_t flags) noexcept
     : deviceId_{deviceId}, prio_{prio}, flags_{flags}
@@ -235,6 +239,77 @@ void HybmStream::Destroy()
     inited_ = false;
 }
 
+void HybmStream::Snapshot(const char *phase) const
+{
+    // CQE_STATUS is read-clear. Leave it exclusively to Synchronize.
+    auto read = [&](drvSqCqPropType_t prop) -> int64_t {
+        halSqCqQueryInfo q{};
+        q.type = DRV_NORMAL_TYPE;
+        q.tsId = tsId_;
+        q.sqId = sqId_;
+        q.prop = prop;
+        const auto rc = DlHalApi::HalSqCqQuery(deviceId_, &q);
+        if (rc) {
+            BM_LOG_WARN("david_prop_error prop=" << prop << " rc=" << rc);
+            return -1;
+        }
+        return q.value[0];
+    };
+    const auto depth = read(DRV_SQCQ_PROP_SQ_DEPTH);
+    const auto head = read(DRV_SQCQ_PROP_SQ_HEAD);
+    const auto tail = read(DRV_SQCQ_PROP_SQ_TAIL);
+    BM_LOG_INFO("david_snapshot phase=" << phase << " submitted=" << davidSends
+                << " calls=" << davidCalls << " depth=" << depth << " hw_head=" << head
+                << " hw_tail=" << tail << " sw_head=" << sqHead_ << " sw_tail=" << sqTail_
+                << " reports=" << davidReports);
+}
+
+void HybmStream::ConfigureProbe(uint32_t batch, bool cqe, bool trace)
+{
+    if (batch != 1 && batch != 64 && batch != 256) { throw std::invalid_argument("David batch"); }
+    static_assert(sizeof(rtStarsSqe_t) == 64);
+    descriptors_.resize(HYBM_SQCQ_DEPTH);
+    batch_ = batch;
+    requireCqe_ = cqe;
+    trace_ = trace;
+    Snapshot("init");
+}
+
+int HybmStream::SubmitProbe(const StreamTask &task, bool endWindow) noexcept
+{
+    // The surrounding StreamTask includes a type tag. Only the 64-byte SQEs
+    // are contiguous in the send buffer. Never span the ring boundary.
+    if (!inited_ || !batch_ || sqTail_ + buffered_ >= HYBM_SQCQ_DEPTH) { return BM_ERROR; }
+    const uint32_t id = sqTail_ + buffered_;
+    if ((id + 1) % HYBM_SQCQ_DEPTH == sqHead_) { return BM_ERROR; }
+    auto &slot = descriptors_[id].davidMemcpySqe;
+    slot = task.sqe.davidMemcpySqe;
+    slot.header.taskId = id;
+    slot.header.wrCqe = requireCqe_ && endWindow;
+    ++buffered_;
+    if (buffered_ < batch_ && !endWindow && id + 1 < HYBM_SQCQ_DEPTH) { return BM_OK; }
+
+    halTaskSendInfo info{};
+    info.type = DRV_NORMAL_TYPE;
+    info.tsId = tsId_;
+    info.sqId = sqId_;
+    info.sqe_addr = reinterpret_cast<uint8_t *>(&descriptors_[sqTail_]);
+    info.sqe_num = buffered_;
+    const auto start = ProbeClock::now();
+    const auto rc = DlHalApi::HalSqTaskSend(deviceId_, &info);
+    davidSendMs += std::chrono::duration<double, std::milli>(ProbeClock::now() - start).count();
+    ++davidCalls;
+    if (rc || (trace_ && (sqTail_ < 2 || endWindow || id >= 2045 || info.pos != sqTail_))) {
+        BM_LOG_INFO("david_send first=" << sqTail_ << " count=" << buffered_ << " pos=" << info.pos
+                    << " last=" << id << " wrCqe=" << unsigned(slot.header.wrCqe) << " rc=" << rc);
+    }
+    if (rc) { return BM_DL_FUNCTION_FAILED; }
+    davidSends += buffered_;
+    sqTail_ = (id + 1) % HYBM_SQCQ_DEPTH;
+    buffered_ = 0;
+    return BM_OK;
+}
+
 int32_t HybmStream::SubmitTasks(const StreamTask &tasks) noexcept
 {
     BM_ASSERT_LOG_AND_RETURN(inited_, "stream not init!", BM_NOT_INITIALIZED);
@@ -364,6 +439,16 @@ int32_t HybmStream::ReceiveCqe(uint32_t &lastTask)
 
         for (uint32_t idx = 0; idx < info.report_cqe_num; idx++) {
             lastTask = reportInfo[idx].taskId;
+            ++davidReports;
+            if (trace_) {
+                BM_LOG_INFO("david_cqe task=" << lastTask << " stream=" << reportInfo[idx].streamId
+                            << " error=" << reportInfo[idx].errorCode);
+            }
+            if (requireCqe_ && (reportInfo[idx].streamId != streamId_ ||
+                                lastTask != (sqTail_ + HYBM_SQCQ_DEPTH - 1) % HYBM_SQCQ_DEPTH)) {
+                BM_LOG_ERROR("unexpected window CQE task=" << lastTask);
+                retFlag = BM_ERROR;
+            }
             if (reportInfo[idx].errorCode != 0) {
                 BM_LOG_ERROR("task exec failed, stream:"
                              << reportInfo[idx].streamId
@@ -375,7 +460,7 @@ int32_t HybmStream::ReceiveCqe(uint32_t &lastTask)
         }
 
 
-        if (info.report_cqe_num == 0) {
+        if (info.report_cqe_num == 0 || requireCqe_) {
             break;
         }
     }
@@ -385,7 +470,8 @@ int32_t HybmStream::ReceiveCqe(uint32_t &lastTask)
 int HybmStream::Synchronize(uint32_t task) noexcept
 {
     BM_ASSERT_LOG_AND_RETURN(inited_, "stream not init!", BM_NOT_INITIALIZED);
-    constexpr int MAX_RETRY = 1000000;
+    if (buffered_) { return BM_INVALID_PARAM; }
+    const int MAX_RETRY = batch_ ? 100000 : 1000000;
     int retry = 0;
     int ret = BM_OK;
     while (sqHead_ != sqTail_ && TaskInRange(task) && retry < MAX_RETRY) {
@@ -400,8 +486,8 @@ int HybmStream::Synchronize(uint32_t task) noexcept
                         << " tail=" << sqTail_ << " cqe=" << status << " retry=" << retry);
         }
         if (status < 0) { return BM_ERROR; }
-        if (!status) { // no cqe
-            while (sqHead_ != head) {
+        if (!status) { // Probe with wrCqe must observe the matching report, even if SQ is empty.
+            while (!requireCqe_ && sqHead_ != head) {
                 sqHead_ = (sqHead_ + 1U) % HYBM_SQCQ_DEPTH;
             }
         } else {
@@ -420,7 +506,7 @@ int HybmStream::Synchronize(uint32_t task) noexcept
         usleep(1U);
     }
 
-    if (retry >= MAX_RETRY) {
+    if (retry >= MAX_RETRY && sqHead_ != sqTail_ && TaskInRange(task)) {
         BM_LOG_ERROR("david_timeout task=" << task << " head=" << sqHead_ << " tail=" << sqTail_);
         return BM_TIMEOUT;
     }

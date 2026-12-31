@@ -42,6 +42,19 @@ namespace mooncake {
 static const bool trace = std::getenv("GLM53_TRACE") != nullptr;
 thread_local size_t conversions = 0;
 thread_local size_t doorbells = 0;
+thread_local size_t totalWqes = 0;
+thread_local double convertMs = 0, sendMs = 0, capacityMs = 0;
+static const bool profileQueues = std::getenv("GLM53_QUEUE") != nullptr;
+struct QueueTimer {
+    double& total;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start = profileQueues ? Clock::now() : Clock::time_point{};
+    ~QueueTimer() {
+        if (profileQueues) {
+            total += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        }
+    }
+};
 static bool IsAscendA5Soc() {
     const char* name = aclrtGetSocName();
     return name && std::strstr(name, "Ascend950");
@@ -733,7 +746,11 @@ struct UbDmaSlot {
 
             HalAsyncDmaWqeOutputPara bout{};
             ++conversions;
-            const int32_t cret = ops->wqe_convert(dev, &bin, &bout);
+            int32_t cret;
+            {
+                QueueTimer timer{convertMs};
+                cret = ops->wqe_convert(dev, &bin, &bout);
+            }
             if (trace) {
                 std::cerr << "ub_convert sq=" << sq_id << " pos=" << pos << " end=" << end
                           << " offset=" << partial_offset << " requested=" << batch_cnt
@@ -800,8 +817,10 @@ struct UbDmaSlot {
         }
         if (trace) {
             std::cerr << "ub_submit sq=" << sq_id << " seq=" << submitted_seq
-                      << " wqes=" << round_wqes << " depth=" << jetty_depth << '\n';
+                      << " wqes=" << round_wqes << " next=" << jetty_write_idx
+                      << " sq_depth=" << sq_depth << " depth=" << jetty_depth << '\n';
         }
+        totalWqes += round_wqes;
         jetty_submitted_wqes += round_wqes;
         inflight_doorbells.emplace_back(submitted_seq, round_wqes);
         return true;
@@ -929,6 +948,7 @@ struct UbDmaSlot {
             return true;
         }
 
+        QueueTimer timer{capacityMs};
         const auto deadline =
             std::chrono::steady_clock::now() +
             std::chrono::milliseconds(std::max(timeout_ms, 1000));
@@ -1126,7 +1146,11 @@ struct UbDmaSlot {
         info.sqe_addr = reinterpret_cast<uint8_t*>(&sqe);
         info.sqe_num = 1U;
         ++doorbells;
-        const int32_t ret = ops->sq_task_send(dev, &info);
+        int32_t ret;
+        {
+            QueueTimer timer{sendMs};
+            ret = ops->sq_task_send(dev, &info);
+        }
         if (ret != kDrvErrorNone) {
             LOG(ERROR) << "[UbDma] halSqTaskSend(UBDMA) failed dev=" << dev
                        << " sq=" << sq_id << " ret=" << ret;

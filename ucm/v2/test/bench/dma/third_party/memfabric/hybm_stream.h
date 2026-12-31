@@ -34,6 +34,10 @@ public:
     void Destroy();
 
     int SubmitTasks(const StreamTask &tasks) noexcept;
+    // Standalone queue probe only. Each window must end with an explicit flush.
+    void ConfigureProbe(uint32_t batch, bool cqe, bool trace);
+    int SubmitProbe(const StreamTask &task, bool endWindow) noexcept;
+    void Snapshot(const char *phase) const;
     int Synchronize(uint32_t task = UINT32_MAX) noexcept;
 
     uint32_t GetId() const;
@@ -66,6 +70,9 @@ private:
     std::atomic<int64_t> runningTaskCount_{0};
     std::vector<StreamTask> taskList_;
     bool wqeFlag_ = false;
+    std::vector<rtStarsSqe_t> descriptors_;
+    uint32_t batch_ = 0, buffered_ = 0;
+    bool trace_ = false, requireCqe_ = false;
     std::atomic_bool inited_ = false;
 };
 
