@@ -28,9 +28,10 @@ def mock_execute(cmd, log, timeout, env):
     ]
     if engine == "david":
         queues = int(env["GLM53_DAVID_QUEUES"])
+        nb_poll = int("GLM53_DAVID_NB_POLL" in env)
         assert streams == 0 and dim == 0
         lines.append(
-            f"david_sdma=1 stream_id=61 sqe_type=11 rt_sq=1 retry=1 head_update=64 queues={queues}"
+            f"david_sdma=1 stream_id=61 sqe_type=11 rt_sq=1 retry=1 head_update=64 queues={queues} nb_poll={nb_poll}"
         )
         spec = ult.UltimateSpec("d", "d", "d", "david", mode, bool(per_block), queues)
         drains, reports, min_calls, _ = ult.expected_david_v4(spec)
@@ -114,6 +115,21 @@ class UltimateTests(unittest.TestCase):
             self.assertIn("Layerwise", report)
             self.assertIn("不聚合 (StoreV2 Event)", report)
             self.assertIn("不聚合 (逐 Block CQE)", report)
+
+    def test_david_nb_4_case_retest(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(ult, "build", return_value="exe") as bld, \
+                patch.object(ult, "execute", side_effect=mock_execute), patch("builtins.print"):
+            runner = ult.Runner(Path(d), None, david_nb_only=True)
+            self.assertEqual(runner.start(), 0)
+            self.assertEqual(bld.call_count, 1)  # only builds david binary
+            with (Path(d) / "means.csv").open() as f:
+                means = list(csv.DictReader(f))
+            self.assertEqual([m["case"] for m in means], [
+                "david-agg-nb-4sq-whole",
+                "david-agg-nb-8sq-whole",
+                "david-agg-nb-4sq-layer",
+                "david-agg-nb-8sq-layer",
+            ])
 
     def test_decode_rejects_bad_event_or_timing_sum(self):
         spec = next(s for s in ult.build_specs() if s.name == "kernel-perblk-4s-layer")

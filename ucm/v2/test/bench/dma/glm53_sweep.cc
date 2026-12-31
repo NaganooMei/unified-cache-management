@@ -169,12 +169,13 @@ class Sweep : public Glm53Layout {
             ? static_cast<uint32_t>(std::stoul(std::getenv("GLM53_DAVID_HEAD_UPDATE")))
             : 0U;
     const bool davidRtSq_ = std::getenv("GLM53_DAVID_RT_SQ") != nullptr;
+    const bool davidNbPoll_ = std::getenv("GLM53_DAVID_NB_POLL") != nullptr;
     const size_t davidQueues_ =
         std::getenv("GLM53_DAVID_QUEUES") ? std::stoul(std::getenv("GLM53_DAVID_QUEUES")) : 1U;
 
     void SyncDavid(Sample* s = nullptr)
     {
-        if (perBlock_) {
+        if (perBlock_ || davidNbPoll_) {
             std::vector<size_t> doneIdx(sdmas_.size(), 0U);
             size_t remaining = 0U;
             for (size_t q = 0; q < sdmas_.size(); ++q) {
@@ -197,13 +198,13 @@ class Sweep : public Glm53Layout {
                                     ? expectedTasksPerSq_[q][doneIdx[q]]
                                     : UINT32_MAX;
                             throw std::runtime_error(
-                                "David per-block CQE task mismatch sq=" + std::to_string(q) +
+                                "David CQE task mismatch sq=" + std::to_string(q) +
                                 " got=" + std::to_string(tid) +
                                 " expected=" + std::to_string(expTid));
                         }
                         ++doneIdx[q];
                         --remaining;
-                        if (s) { ++s->eventSyncs; }
+                        if (s && perBlock_) { ++s->eventSyncs; }
                         progressed = true;
                     }
                 }
@@ -211,10 +212,10 @@ class Sweep : public Glm53Layout {
                     if (Clock::now() >= deadline) {
                         for (size_t q = 0; q < sdmas_.size(); ++q) {
                             if (doneIdx[q] < expectedTasksPerSq_[q].size()) {
-                                sdmas_[q]->Snapshot("perblk_timeout");
+                                sdmas_[q]->Snapshot("nb_poll_timeout");
                             }
                         }
-                        throw std::runtime_error("David per-block CQE poll timed out, remaining=" +
+                        throw std::runtime_error("David non-blocking CQE poll timed out, remaining=" +
                                                  std::to_string(remaining));
                     }
                     std::this_thread::yield();
@@ -303,12 +304,16 @@ class Sweep : public Glm53Layout {
                 const int base = waveOps / int(qCount);
                 const int rem = waveOps % int(qCount);
                 int cursor = waveStart;
+                if (davidNbPoll_) {
+                    for (auto& v : expectedTasksPerSq_) { v.clear(); }
+                }
                 std::fill(activeSdma_.begin(), activeSdma_.end(), false);
                 for (size_t q = 0; q < qCount; ++q) {
                     const int cnt = base + (int(q) < rem ? 1 : 0);
                     if (cnt == 0) { continue; }
                     activeSdma_[q] = true;
                     if (cqe_) { ++expectedReports_; }
+                    uint32_t lastTaskId = 0U;
                     for (int k = 0; k < cnt; ++k, ++cursor) {
                         const auto& t = tensors_[g.first + (cursor % g.count)];
                         const int b = order_[cursor / g.count];
@@ -316,8 +321,9 @@ class Sweep : public Glm53Layout {
                         const bool end = (k + 1 == cnt);
                         ACL_CHECK(ock::mf::SubmitDavid(sdmas_[q].get(),
                                                        DisjointOutput(t, dstId_[b]), in, t.bytes,
-                                                       true, end));
+                                                       true, end, false, &lastTaskId));
                     }
+                    if (davidNbPoll_) { expectedTasksPerSq_[q].push_back(lastTaskId); }
                 }
                 if (waveStart + waveOps < limit) {
                     const double c0 = CpuMs();
@@ -779,9 +785,9 @@ public:
             sdmas_.push_back(std::move(stm));
         }
         std::printf(
-            "david_sdma=1 stream_id=%u sqe_type=%u rt_sq=%d retry=%d head_update=%u queues=%zu\n",
+            "david_sdma=1 stream_id=%u sqe_type=%u rt_sq=%d retry=%d head_update=%u queues=%zu nb_poll=%d\n",
             sdmas_[0]->GetId(), unsigned(ock::mf::RT_STARS_SQE_TYPE_SDMA), int(davidRtSq_),
-            int(davidRetry_), davidHeadUpd_, davidQueues_);
+            int(davidRetry_), davidHeadUpd_, davidQueues_, int(davidNbPoll_));
 #elif defined(SWEEP_HAL)
         if (ubThreads_ < 1U || ubThreads_ > 8U) { throw std::invalid_argument("invalid UB threads"); }
         if (ubThreads_ > 1U) {

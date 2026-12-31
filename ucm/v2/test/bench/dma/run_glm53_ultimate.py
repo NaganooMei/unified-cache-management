@@ -29,26 +29,33 @@ class UltimateSpec:
     mode: str    # "whole" | "layer"
     per_block: bool
     parallel: int  # 4 streams or 4/8 SQs
+    nb_poll: bool = False
 
     @property
     def name(self):
         return f"{self.scheme}-{self.mode}"
 
 
-def build_specs(modes=("whole", "layer")):
-    templates = (
-        ("acl-agg-4s", "原生 ACL (4 Stream)", "聚合 (Stream Sync)", "native", False, 4),
-        ("acl-perblk-4s", "原生 ACL (4 Stream)", "不聚合 (StoreV2 Event)", "native", True, 4),
-        ("kernel-agg-4s", "Ascend C Kernel (4 Stream)", "聚合 (Stream Sync)", "direct", False, 4),
-        ("kernel-perblk-4s", "Ascend C Kernel (4 Stream)", "不聚合 (StoreV2 Event)", "direct", True, 4),
-        ("david-agg-4sq", "David SDMA (4 SQ)", "聚合 (波/层尾 CQE)", "david", False, 4),
-        ("david-perblk-4sq", "David SDMA (4 SQ)", "不聚合 (逐 Block CQE)", "david", True, 4),
-        ("david-agg-8sq", "David SDMA (8 SQ)", "聚合 (波/层尾 CQE)", "david", False, 8),
-    )
+def build_specs(modes=("whole", "layer"), david_nb_only=False):
+    if david_nb_only:
+        templates = (
+            ("david-agg-nb-4sq", "David SDMA (4 SQ)", "聚合 (非阻塞 CQE)", "david", False, 4, True),
+            ("david-agg-nb-8sq", "David SDMA (8 SQ)", "聚合 (非阻塞 CQE)", "david", False, 8, True),
+        )
+    else:
+        templates = (
+            ("acl-agg-4s", "原生 ACL (4 Stream)", "聚合 (Stream Sync)", "native", False, 4, False),
+            ("acl-perblk-4s", "原生 ACL (4 Stream)", "不聚合 (StoreV2 Event)", "native", True, 4, False),
+            ("kernel-agg-4s", "Ascend C Kernel (4 Stream)", "聚合 (Stream Sync)", "direct", False, 4, False),
+            ("kernel-perblk-4s", "Ascend C Kernel (4 Stream)", "不聚合 (StoreV2 Event)", "direct", True, 4, False),
+            ("david-agg-4sq", "David SDMA (4 SQ)", "聚合 (波/层尾 CQE)", "david", False, 4, False),
+            ("david-perblk-4sq", "David SDMA (4 SQ)", "不聚合 (逐 Block CQE)", "david", True, 4, False),
+            ("david-agg-8sq", "David SDMA (8 SQ)", "聚合 (波/层尾 CQE)", "david", False, 8, False),
+        )
     out = []
     for mode in modes:
-        for scheme, label, form, engine, per_block, parallel in templates:
-            out.append(UltimateSpec(scheme, label, form, engine, mode, per_block, parallel))
+        for scheme, label, form, engine, per_block, parallel, nb_poll in templates:
+            out.append(UltimateSpec(scheme, label, form, engine, mode, per_block, parallel, nb_poll))
     return tuple(out)
 
 
@@ -88,6 +95,8 @@ def decode_v4(spec, text, rounds):
         david_cfg = f"rt_sq=1 retry=1 head_update=64 queues={spec.parallel}"
         if "david_sdma=1 " not in text or "sqe_type=11" not in text or david_cfg not in text:
             raise ValueError("unexpected David A3 configuration")
+        if spec.nb_poll and "nb_poll=1" not in text:
+            raise ValueError("missing nb_poll=1 confirmation")
 
     sample_lines = [l[7:].split(",") for l in lines if l.startswith("sample=")]
     t4_lines = [l[10:].split(",") for l in lines if l.startswith("timing_v4=")]
@@ -257,9 +266,9 @@ def aggregate_v4(summary, specs_by_name):
 
 
 class Runner:
-    def __init__(self, out, cann, modes=("whole", "layer")):
+    def __init__(self, out, cann, modes=("whole", "layer"), david_nb_only=False):
         self.out, self.cann = out, cann
-        self.specs = build_specs(modes)
+        self.specs = build_specs(modes, david_nb_only=david_nb_only)
         self.specs_by_name = {s.name: s for s in self.specs}
         self.binaries = {}
         self.status, self.raw, self.summary = [], [], []
@@ -293,6 +302,8 @@ class Runner:
                 GLM53_DAVID_RT_SQ="1",
                 GLM53_DAVID_QUEUES=str(spec.parallel),
             )
+            if spec.nb_poll:
+                env["GLM53_DAVID_NB_POLL"] = "1"
             streams, dim = 0, 0
         elif spec.engine == "direct":
             streams, dim = spec.parallel, 32
@@ -325,12 +336,14 @@ class Runner:
         return False
 
     def start(self):
+        needed = dict.fromkeys(s.engine for s in self.specs)
         build_specs_map = {
             "native": Case("native", "2m-both", streams=4),
             "direct": Case("direct", "2m-both", streams=4, dim=32, tile=32, buffers=1),
             "david": Case("david", "2m-both", streams=0),
         }
-        for engine, build_case in build_specs_map.items():
+        for engine in needed:
+            build_case = build_specs_map[engine]
             try:
                 self.binaries[engine] = build(build_case, self.out, self.cann)
             except ERRORS as exc:
@@ -401,12 +414,14 @@ class Runner:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--david-nb-retest", action="store_true",
+                   help="only retest David aggregated 4/8 SQ with non-blocking CQE polling (4 cases)")
     p.add_argument("--mode", nargs="+", choices=("whole", "layer"), default=["whole", "layer"])
     a = p.parse_args()
-    specs = build_specs(a.mode)
+    specs = build_specs(a.mode, david_nb_only=a.david_nb_retest)
     if a.dry_run:
         for s in specs:
-            print(f"{s.name:24s} engine={s.engine:6s} parallel={s.parallel} per_block={int(s.per_block)}")
+            print(f"{s.name:24s} engine={s.engine:6s} parallel={s.parallel} per_block={int(s.per_block)} nb_poll={int(s.nb_poll)}")
         print(f"Total cases: {len(specs)}")
         return 0
     if not shutil.which("numactl"):
@@ -425,7 +440,8 @@ def main():
     print("HugeTLB", info, "cpu=", cpus, flush=True)
     if pages < HUGE_PAGES:
         p.error(f"need {HUGE_PAGES} free 2 MiB pages on node 3")
-    out = Path(tempfile.mkdtemp(prefix="glm53-ultimate-", dir=Path.cwd()))
+    prefix = "glm53-david-nb-" if a.david_nb_retest else "glm53-ultimate-"
+    out = Path(tempfile.mkdtemp(prefix=prefix, dir=Path.cwd()))
     print(f"output={out}", flush=True)
     with (out / "environment.log").open("w") as log:
         print(cann, info, "cpu=", cpus, file=log, flush=True)
@@ -433,7 +449,7 @@ def main():
                     ["bisheng", "--version"], ["numactl", "-H"], ["npu-smi", "info"]):
             if shutil.which(cmd[0]):
                 subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
-    return Runner(out, cann, modes=a.mode).start()
+    return Runner(out, cann, modes=a.mode, david_nb_only=a.david_nb_retest).start()
 
 
 if __name__ == "__main__":
