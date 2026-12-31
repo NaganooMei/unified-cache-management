@@ -33,7 +33,36 @@ class DlHalApi {
         static void* lib = dlopen("libascend_hal.so", RTLD_NOW | RTLD_LOCAL);
         return lib;
     }
+    static void* RuntimeLibrary()
+    {
+        static void* lib = []() -> void* {
+            void* h = dlopen("libruntime.so", RTLD_LAZY | RTLD_NOLOAD);
+            if (!h) { h = dlopen("libruntime.so", RTLD_NOW | RTLD_LOCAL); }
+            return h;
+        }();
+        return lib;
+    }
+    template <class F>
+    static void ResolveRuntime(F& fn, const char* name)
+    {
+        void* sym = dlsym(RTLD_DEFAULT, name);
+        if (!sym) {
+            void* handle = RuntimeLibrary();
+            if (!handle) { throw std::runtime_error("dlopen libruntime.so failed"); }
+            sym = dlsym(handle, name);
+        }
+        if (!sym) { throw std::runtime_error(std::string("missing ") + name); }
+        fn = reinterpret_cast<F>(sym);
+    }
 public:
+    inline static int (*RtStreamGetSqid)(void*, uint32_t*) = nullptr;
+    inline static int (*RtStreamGetCqid)(void*, uint32_t*, uint32_t*) = nullptr;
+
+    static void LoadRuntimeStream()
+    {
+        ResolveRuntime(RtStreamGetSqid, "rtStreamGetSqid");
+        ResolveRuntime(RtStreamGetCqid, "rtStreamGetCqid");
+    }
     inline static int (*HalResourceIdAlloc)(uint32_t, struct halResourceIdInputInfo *, struct halResourceIdOutputInfo *) = nullptr;
     inline static int (*HalResourceIdFree)(uint32_t, struct halResourceIdInputInfo *) = nullptr;
     inline static int (*HalResourceConfig)(uint32_t, struct halResourceIdInputInfo *, struct halResourceConfigInfo *) = nullptr;

@@ -31,11 +31,13 @@ public:
     }
 
     int Initialize() noexcept;
+    int InitializeRuntime() noexcept;
     void Destroy();
 
     int SubmitTasks(const StreamTask &tasks) noexcept;
     // Standalone queue probe only. Each window must end with an explicit flush.
-    void ConfigureProbe(uint32_t batch, bool cqe, bool trace);
+    void ConfigureProbe(uint32_t batch, bool cqe, bool trace, bool retryNoRes = false,
+                        uint32_t headUpdateEvery = 0);
     int SubmitProbe(const StreamTask &task, bool endWindow) noexcept;
     void Snapshot(const char *phase) const;
     int Synchronize(uint32_t task = UINT32_MAX) noexcept;
@@ -66,13 +68,19 @@ private:
     uint32_t streamId_{UINT32_MAX};
     uint32_t sqHead_{0};
     uint32_t sqTail_{0};
+    uint32_t sqDepth_{HYBM_SQCQ_DEPTH};
     void *stackPtr_{nullptr};
+    void *rtStream_{nullptr};
+    bool runtimeSq_{false};
     std::atomic<int64_t> runningTaskCount_{0};
     std::vector<StreamTask> taskList_;
     bool wqeFlag_ = false;
     std::vector<rtStarsSqe_t> descriptors_;
     uint32_t batch_ = 0, buffered_ = 0;
     bool trace_ = false, requireCqe_ = false;
+    bool retryNoRes_ = false;
+    uint32_t headUpdateEvery_ = 0;
+    uint64_t allocSeq_ = 0;
     std::atomic_bool inited_ = false;
 };
 

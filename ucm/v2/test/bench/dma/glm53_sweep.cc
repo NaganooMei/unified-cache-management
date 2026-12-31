@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone A5 H2D microbenchmarks. See GLM53_SWEEP.md.
 #include "glm53_sweep_host.h"
+#include <atomic>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <pthread.h>
+#include <thread>
 
 #ifdef SWEEP_DAVID
 #include "third_party/memfabric/david.h"
 #elif defined(SWEEP_HAL)
 #include "third_party/mooncake/ubdma_copy.h"
 namespace mooncake {
-extern thread_local size_t conversions, doorbells, totalWqes;
-extern thread_local double convertMs, sendMs, capacityMs;
+extern std::atomic<size_t> conversions, doorbells, totalWqes, cqeReports;
+extern std::atomic<uint64_t> convertNs, sendNs, capacityNs;
 }
 #elif defined(SWEEP_KERNEL)
 extern "C" void LaunchSweep(void*, uint8_t*, uint8_t*, uint32_t, uint32_t);
@@ -25,12 +32,97 @@ struct Options {
 
 struct Sample {
     double convert = 0, send = 0, capacity = 0, inner = 0;
-    size_t descriptors = 0, calls = 0, drains = 0, reports = 0;
+    size_t descriptors = 0, calls = 0, drains = 0, reports = 0, retries = 0;
     double wall = 0, wait = 0, cpu = 0, sort = 0;
     std::array<double, kLayers> layerMs{};
     size_t bytes = 0, ios = 0, copies = 0, launches = 0, uploads = 0, syncs = 0;
     size_t converts = 0, sends = 0, queues = 0, polls = 0;
 };
+
+#ifdef SWEEP_HAL
+void PinCurrentThread(int cpu)
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0) {
+        throw std::runtime_error("pthread_setaffinity_np failed for CPU " + std::to_string(cpu));
+    }
+}
+
+std::vector<int> ParseCsvInts(const char* s)
+{
+    std::vector<int> out;
+    if (!s || !*s) { return out; }
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) { out.push_back(std::stoi(item)); }
+    }
+    return out;
+}
+
+class UbWorkerPool {
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+
+public:
+    std::atomic<uint64_t> workerCpuNs{0};
+
+    explicit UbWorkerPool(const std::vector<int>& workerCpus)
+    {
+        workers_.reserve(workerCpus.size());
+        for (size_t idx = 0; idx < workerCpus.size(); ++idx) {
+            const int cpu = workerCpus[idx];
+            workers_.emplace_back([this, idx, cpu] {
+                PinCurrentThread(cpu);
+                std::printf("ub_worker=%zu cpu=%d\n", idx, sched_getcpu());
+                for (;;) {
+                    std::function<void()> fn;
+                    {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
+                        if (stop_ && queue_.empty()) { return; }
+                        fn = std::move(queue_.front());
+                        queue_.pop_front();
+                    }
+                    const double t0 = CpuMs();
+                    fn();
+                    const double dtMs = CpuMs() - t0;
+                    if (dtMs > 0.0) {
+                        workerCpuNs.fetch_add(static_cast<uint64_t>(dtMs * 1e6),
+                                              std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+    }
+
+    void Submit(std::function<void()> fn)
+    {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_.push_back(std::move(fn));
+        }
+        cv_.notify_one();
+    }
+
+    ~UbWorkerPool()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) { t.join(); }
+        }
+    }
+};
+#endif
 
 double Ms(Clock::time_point begin)
 {
@@ -61,6 +153,12 @@ class Sweep : public Glm53Layout {
     std::unique_ptr<ock::mf::HybmStream> sdma_;
     const int prefix_ = std::getenv("GLM53_PREFIX") ? std::stoi(std::getenv("GLM53_PREFIX")) : 0;
     const bool cqe_ = std::getenv("GLM53_CQE") != nullptr;
+    const bool davidRetry_ = std::getenv("GLM53_DAVID_RETRY") != nullptr;
+    const uint32_t davidHeadUpd_ =
+        std::getenv("GLM53_DAVID_HEAD_UPDATE")
+            ? static_cast<uint32_t>(std::stoul(std::getenv("GLM53_DAVID_HEAD_UPDATE")))
+            : 0U;
+    const bool davidRtSq_ = std::getenv("GLM53_DAVID_RT_SQ") != nullptr;
 
     void SyncDavid()
     {
@@ -127,6 +225,10 @@ class Sweep : public Glm53Layout {
     }
 #elif defined(SWEEP_HAL)
     const size_t windowIO_ = queueProbe_ ? std::stoul(std::getenv("GLM53_QUEUE")) : kIO;
+    const size_t ubThreads_ =
+        std::getenv("GLM53_UB_THREADS") ? std::stoul(std::getenv("GLM53_UB_THREADS")) : 1U;
+    const bool ubCqe_ = std::getenv("GLM53_UB_CQE") != nullptr;
+    std::unique_ptr<UbWorkerPool> ubPool_;
     mooncake::UbDmaCopyEngine hal_;
     std::vector<mooncake::UbDmaCopyOp> ops_;
     std::vector<mooncake::UbDmaSlotTarget> tickets_;
@@ -193,10 +295,17 @@ class Sweep : public Glm53Layout {
         // An independent bounded variant uses the same UB DMA engine and polling.
         auto send = [&](auto& ops) {
             if (queueProbe_ && trace_) {
-                std::fprintf(stderr, "ub_window=%zu ios=%zu\n", s.drains, ops.size());
+                std::fprintf(stderr, "ub_window=%zu ios=%zu threads=%zu cqe=%d\n", s.drains,
+                             ops.size(), ubThreads_, int(ubCqe_));
             }
             tickets_.clear();
-            const auto rc = hal_.Submit(true, ops, {}, tickets_);
+            mooncake::UbDmaCopyEngine::TaskRunner runner{};
+            size_t concurrency = 0U;
+            if (ubPool_) {
+                runner = [this](std::function<void()> fn) { ubPool_->Submit(std::move(fn)); };
+                concurrency = ubThreads_ - 1U;
+            }
+            const auto rc = hal_.Submit(true, ops, runner, tickets_, concurrency);
             if (rc == UbDmaSubmitResult::kFallbackAcl) {
                 throw std::runtime_error("HAL requested ACL fallback (not executed)");
             }
@@ -307,11 +416,17 @@ class Sweep : public Glm53Layout {
         Sample s;
 #ifdef SWEEP_DAVID
         ock::mf::davidSends = ock::mf::davidQueries = 0;
-        ock::mf::davidCalls = ock::mf::davidReports = 0;
+        ock::mf::davidCalls = ock::mf::davidReports = ock::mf::davidRetries = 0;
         ock::mf::davidSendMs = 0;
 #elif defined(SWEEP_HAL)
-        mooncake::conversions = mooncake::doorbells = mooncake::totalWqes = 0;
-        mooncake::convertMs = mooncake::sendMs = mooncake::capacityMs = 0;
+        mooncake::conversions.store(0U, std::memory_order_relaxed);
+        mooncake::doorbells.store(0U, std::memory_order_relaxed);
+        mooncake::totalWqes.store(0U, std::memory_order_relaxed);
+        mooncake::cqeReports.store(0U, std::memory_order_relaxed);
+        mooncake::convertNs.store(0U, std::memory_order_relaxed);
+        mooncake::sendNs.store(0U, std::memory_order_relaxed);
+        mooncake::capacityNs.store(0U, std::memory_order_relaxed);
+        if (ubPool_) { ubPool_->workerCpuNs.store(0U, std::memory_order_relaxed); }
 #endif
         const double cpu = CpuMs();
         const auto start = Clock::now();
@@ -340,19 +455,27 @@ class Sweep : public Glm53Layout {
         s.send = ock::mf::davidSendMs;
         s.calls = ock::mf::davidCalls;
         s.reports = ock::mf::davidReports;
+        s.retries = ock::mf::davidRetries;
         if (queueProbe_ && (s.sends != (prefix_ ? size_t(prefix_) : s.ios) ||
                             (cqe_ && s.reports != s.drains))) {
             throw std::runtime_error("David SQE/CQE count mismatch");
         }
         if (!s.sends || !s.polls) { throw std::runtime_error("no David submissions or queries"); }
 #elif defined(SWEEP_HAL)
-        s.convert = mooncake::convertMs;
-        s.send = mooncake::sendMs;
-        s.capacity = mooncake::capacityMs;
-        s.descriptors = mooncake::totalWqes;
-        s.calls = mooncake::doorbells;
-        s.converts = mooncake::conversions;
-        s.sends = mooncake::doorbells;
+        if (ubPool_) {
+            s.cpu += static_cast<double>(ubPool_->workerCpuNs.load(std::memory_order_relaxed)) *
+                     1e-6;
+        }
+        s.convert =
+            static_cast<double>(mooncake::convertNs.load(std::memory_order_relaxed)) * 1e-6;
+        s.send = static_cast<double>(mooncake::sendNs.load(std::memory_order_relaxed)) * 1e-6;
+        s.capacity =
+            static_cast<double>(mooncake::capacityNs.load(std::memory_order_relaxed)) * 1e-6;
+        s.descriptors = mooncake::totalWqes.load(std::memory_order_relaxed);
+        s.calls = mooncake::doorbells.load(std::memory_order_relaxed);
+        s.reports = ubCqe_ ? mooncake::cqeReports.load(std::memory_order_relaxed) : 0U;
+        s.converts = mooncake::conversions.load(std::memory_order_relaxed);
+        s.sends = s.calls;
         if (!s.sends || !s.converts) { throw std::runtime_error("no hardware submission"); }
 #endif
         return s;
@@ -401,14 +524,29 @@ public:
             throw std::invalid_argument("invalid David prefix");
         }
         MfHal::LoadStream();
+        if (davidRtSq_) { MfHal::LoadRuntimeStream(); }
         sdma_ = std::make_unique<ock::mf::HybmStream>(LogicDevice(opt_.device), 0, 0);
-        ACL_CHECK(sdma_->Initialize());
+        ACL_CHECK(davidRtSq_ ? sdma_->InitializeRuntime() : sdma_->Initialize());
         if (queueProbe_) {
-            sdma_->ConfigureProbe(std::stoi(std::getenv("GLM53_QUEUE")), cqe_, trace_);
+            sdma_->ConfigureProbe(std::stoi(std::getenv("GLM53_QUEUE")), cqe_, trace_, davidRetry_,
+                                  davidHeadUpd_);
         }
-        std::printf("david_sdma=1 stream_id=%u sqe_type=%u\n", sdma_->GetId(),
-                    unsigned(ock::mf::RT_STARS_SQE_TYPE_SDMA));
+        std::printf("david_sdma=1 stream_id=%u sqe_type=%u rt_sq=%d retry=%d head_update=%u\n",
+                    sdma_->GetId(), unsigned(ock::mf::RT_STARS_SQE_TYPE_SDMA), int(davidRtSq_),
+                    int(davidRetry_), davidHeadUpd_);
 #elif defined(SWEEP_HAL)
+        if (ubThreads_ < 1U || ubThreads_ > 8U) { throw std::invalid_argument("invalid UB threads"); }
+        if (ubThreads_ > 1U) {
+            const auto cpus = ParseCsvInts(std::getenv("GLM53_UB_CPUS"));
+            if (cpus.size() < ubThreads_) {
+                throw std::invalid_argument("GLM53_UB_CPUS must provide at least GLM53_UB_THREADS CPUs");
+            }
+            PinCurrentThread(cpus[0]);
+            std::vector<int> workerCpus(cpus.begin() + 1, cpus.begin() + ubThreads_);
+            ubPool_ = std::make_unique<UbWorkerPool>(workerCpus);
+        }
+        std::printf("ub_config threads=%zu cqe=%d main_cpu=%d\n", ubThreads_, int(ubCqe_),
+                    sched_getcpu());
         if (!hal_.IsEnabledForCurrentSoc() || !hal_.Initialize(opt_.device, 30000)) {
             throw std::runtime_error("HAL unavailable: check Ascend950, symbols and UB link");
         }
@@ -473,6 +611,9 @@ public:
                 std::printf("queue_sample=%d,%.9f,%.9f,%.9f,%.9f,%zu,%zu,%zu,%zu\n",
                             i, s.convert, s.send, s.capacity, s.inner, s.descriptors, s.calls,
                             s.drains, s.reports);
+#ifdef SWEEP_DAVID
+                std::printf("david_retries=%d,%zu\n", i, s.retries);
+#endif
             }
             if (opt_.mode == "layer") {
                 for (int l = 0; l < kLayers; ++l) {
@@ -493,6 +634,7 @@ public:
 #ifdef SWEEP_DAVID
         sdma_.reset();
 #elif defined(SWEEP_HAL)
+        ubPool_.reset();
         hal_.Finalize();
 #endif
         for (auto stream : streams_) {

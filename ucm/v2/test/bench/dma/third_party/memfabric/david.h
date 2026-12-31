@@ -14,7 +14,7 @@
 #include "hybm_stream.h"
 
 namespace ock::mf {
-extern thread_local size_t davidSends, davidQueries, davidCalls, davidReports;
+extern thread_local size_t davidSends, davidQueries, davidCalls, davidReports, davidRetries;
 extern thread_local double davidSendMs;
 static_assert(sizeof(RtDavidStarsMemcpySqeT) == 64);
 inline int SubmitDavid(HybmStream* hStream, void* destVA, const void* srcVA, size_t count,

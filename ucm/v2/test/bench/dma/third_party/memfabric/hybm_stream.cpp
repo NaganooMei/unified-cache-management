@@ -12,12 +12,14 @@
 // Adapted for UCM's isolated Ascend 950 probe (see README.md).
 #include "hybm_stream.h"
 #include "probe_hal.h"
+#include <acl/acl_rt.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <iostream>
 #include <cstdlib>
 #include <chrono>
 #include <stdexcept>
+#include <thread>
 
 #define BM_LOG_INFO(x) do { std::clog << x << std::endl; } while (0)
 #define BM_LOG_ERROR(x) BM_LOG_INFO(x)
@@ -30,7 +32,9 @@ namespace mf {
 constexpr uint32_t UN40 = 40;
 constexpr int BM_OK = 0, BM_ERROR = -1, BM_NOT_INITIALIZED = -2;
 constexpr int BM_DL_FUNCTION_FAILED = -3, BM_TIMEOUT = -4, BM_INVALID_PARAM = -5;
-thread_local size_t davidSends = 0, davidQueries = 0, davidCalls = 0, davidReports = 0;
+constexpr int DRV_ERR_NO_RESOURCES = 14;
+constexpr int DRV_ERR_WAIT_TIMEOUT = 16;
+thread_local size_t davidSends = 0, davidQueries = 0, davidCalls = 0, davidReports = 0, davidRetries = 0;
 thread_local double davidSendMs = 0;
 using ProbeClock = std::chrono::steady_clock;
 
@@ -55,8 +59,70 @@ int HybmStream::Initialize() noexcept
 
     BM_LOG_INFO("init stream ok, stream:" << streamId_ << " sq:" << sqId_ << " cq:" << cqId_ << " logic:" << logicCq_
                                           << " ssid:" << ssid);
+    sqDepth_ = HYBM_SQCQ_DEPTH;
+    runtimeSq_ = false;
     runningTaskCount_.store(0L);
-    taskList_.resize(HYBM_SQCQ_DEPTH);
+    taskList_.resize(sqDepth_);
+    inited_ = true;
+    return BM_OK;
+}
+
+int HybmStream::InitializeRuntime() noexcept
+{
+    tsId_ = 0;
+    constexpr uint32_t kFastFlags = ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC;
+    aclrtStream stm = nullptr;
+    if (aclrtCreateStreamWithConfig(&stm, 0U, kFastFlags) != ACL_SUCCESS || stm == nullptr) {
+        stm = nullptr;
+        if (aclrtCreateStreamWithConfig(&stm, 0U, 0U) != ACL_SUCCESS || stm == nullptr) {
+            BM_LOG_ERROR("aclrtCreateStreamWithConfig failed");
+            return BM_ERROR;
+        }
+    }
+    int32_t stmId = -1;
+    if (aclrtStreamGetId(stm, &stmId) != ACL_SUCCESS || stmId < 0 || stmId > UINT16_MAX) {
+        BM_LOG_ERROR("aclrtStreamGetId failed");
+        (void)aclrtDestroyStream(stm);
+        return BM_ERROR;
+    }
+    uint32_t sq = 0, cq = 0, lcq = 0;
+    if (DlHalApi::RtStreamGetSqid(stm, &sq) != 0 || DlHalApi::RtStreamGetCqid(stm, &cq, &lcq) != 0) {
+        BM_LOG_ERROR("rtStreamGetSqid/Cqid failed");
+        (void)aclrtDestroyStream(stm);
+        return BM_ERROR;
+    }
+    rtStream_ = stm;
+    runtimeSq_ = true;
+    streamId_ = static_cast<uint32_t>(stmId);
+    sqId_ = sq;
+    cqId_ = cq;
+    logicCq_ = lcq;
+
+    halSqCqQueryInfo depthQ{};
+    depthQ.type = DRV_NORMAL_TYPE;
+    depthQ.tsId = tsId_;
+    depthQ.sqId = sqId_;
+    depthQ.prop = DRV_SQCQ_PROP_SQ_DEPTH;
+    sqDepth_ = (DlHalApi::HalSqCqQuery(deviceId_, &depthQ) == 0 && depthQ.value[0] > 1U)
+                   ? static_cast<uint32_t>(depthQ.value[0])
+                   : HYBM_SQCQ_DEPTH;
+
+    halSqCqQueryInfo headQ{};
+    headQ.type = DRV_NORMAL_TYPE;
+    headQ.tsId = tsId_;
+    headQ.sqId = sqId_;
+    headQ.prop = DRV_SQCQ_PROP_SQ_HEAD;
+    if (DlHalApi::HalSqCqQuery(deviceId_, &headQ) == 0 &&
+        (headQ.value[0] & 0xFFFFU) < sqDepth_) {
+        sqHead_ = static_cast<uint32_t>(headQ.value[0] & 0xFFFFU);
+        sqTail_ = sqHead_;
+    }
+
+    BM_LOG_INFO("init runtime stream ok, stream:" << streamId_ << " sq:" << sqId_ << " cq:" << cqId_
+                                                  << " logic:" << logicCq_ << " depth:" << sqDepth_
+                                                  << " head:" << sqHead_);
+    runningTaskCount_.store(0L);
+    taskList_.resize(sqDepth_);
     inited_ = true;
     return BM_OK;
 }
@@ -203,6 +269,22 @@ void HybmStream::Destroy()
         return;
     }
 
+    if (runtimeSq_) {
+        if (rtStream_ != nullptr) {
+            (void)aclrtStreamAbort(static_cast<aclrtStream>(rtStream_));
+            (void)aclrtDestroyStream(static_cast<aclrtStream>(rtStream_));
+            rtStream_ = nullptr;
+        }
+        runtimeSq_ = false;
+        tsId_ = std::numeric_limits<uint32_t>::max();
+        sqId_ = 0;
+        cqId_ = 0;
+        logicCq_ = 0;
+        streamId_ = UINT32_MAX;
+        inited_ = false;
+        return;
+    }
+
     halSqCqFreeInfo info{};
     info.type = DRV_NORMAL_TYPE;
     info.tsId = tsId_;
@@ -264,14 +346,18 @@ void HybmStream::Snapshot(const char *phase) const
                 << " reports=" << davidReports);
 }
 
-void HybmStream::ConfigureProbe(uint32_t batch, bool cqe, bool trace)
+void HybmStream::ConfigureProbe(uint32_t batch, bool cqe, bool trace, bool retryNoRes,
+                                uint32_t headUpdateEvery)
 {
     if (batch != 1 && batch != 64 && batch != 256) { throw std::invalid_argument("David batch"); }
     static_assert(sizeof(rtStarsSqe_t) == 64);
-    descriptors_.resize(HYBM_SQCQ_DEPTH);
+    descriptors_.resize(sqDepth_);
     batch_ = batch;
     requireCqe_ = cqe;
     trace_ = trace;
+    retryNoRes_ = retryNoRes;
+    headUpdateEvery_ = headUpdateEvery;
+    allocSeq_ = 0;
     Snapshot("init");
 }
 
@@ -279,15 +365,18 @@ int HybmStream::SubmitProbe(const StreamTask &task, bool endWindow) noexcept
 {
     // The surrounding StreamTask includes a type tag. Only the 64-byte SQEs
     // are contiguous in the send buffer. Never span the ring boundary.
-    if (!inited_ || !batch_ || sqTail_ + buffered_ >= HYBM_SQCQ_DEPTH) { return BM_ERROR; }
+    if (!inited_ || !batch_ || sqTail_ + buffered_ >= sqDepth_) { return BM_ERROR; }
     const uint32_t id = sqTail_ + buffered_;
-    if ((id + 1) % HYBM_SQCQ_DEPTH == sqHead_) { return BM_ERROR; }
+    if ((id + 1U) % sqDepth_ == sqHead_) { return BM_ERROR; }
     auto &slot = descriptors_[id].davidMemcpySqe;
     slot = task.sqe.davidMemcpySqe;
-    slot.header.taskId = id;
-    slot.header.wrCqe = requireCqe_ && endWindow;
+    slot.header.taskId = static_cast<uint16_t>(id);
+    slot.header.wrCqe = (requireCqe_ && endWindow) ? 1U : 0U;
+    ++allocSeq_;
+    slot.header.headUpdate =
+        (headUpdateEvery_ && ((allocSeq_ % headUpdateEvery_) == 0U || endWindow)) ? 1U : 0U;
     ++buffered_;
-    if (buffered_ < batch_ && !endWindow && id + 1 < HYBM_SQCQ_DEPTH) { return BM_OK; }
+    if (buffered_ < batch_ && !endWindow && id + 1U < sqDepth_) { return BM_OK; }
 
     halTaskSendInfo info{};
     info.type = DRV_NORMAL_TYPE;
@@ -296,16 +385,37 @@ int HybmStream::SubmitProbe(const StreamTask &task, bool endWindow) noexcept
     info.sqe_addr = reinterpret_cast<uint8_t *>(&descriptors_[sqTail_]);
     info.sqe_num = buffered_;
     const auto start = ProbeClock::now();
-    const auto rc = DlHalApi::HalSqTaskSend(deviceId_, &info);
+    int rc = DlHalApi::HalSqTaskSend(deviceId_, &info);
+    if (rc == DRV_ERR_NO_RESOURCES && retryNoRes_) {
+        constexpr uint32_t kMaxNoResRetries = 100000U;
+        uint32_t localRetries = 0U;
+        while (rc == DRV_ERR_NO_RESOURCES && localRetries < kMaxNoResRetries) {
+            ++localRetries;
+            ++davidRetries;
+            if (localRetries <= 256U) {
+                std::this_thread::yield();
+            } else {
+                usleep(1U);
+            }
+            rc = DlHalApi::HalSqTaskSend(deviceId_, &info);
+        }
+        if (trace_ || rc != 0) {
+            BM_LOG_INFO("david_retry first=" << sqTail_ << " count=" << buffered_
+                        << " retries=" << localRetries << " rc=" << rc);
+        }
+        if (rc != 0) { Snapshot("retry_timeout"); }
+    }
     davidSendMs += std::chrono::duration<double, std::milli>(ProbeClock::now() - start).count();
     ++davidCalls;
-    if (rc || (trace_ && (sqTail_ < 2 || endWindow || id >= 2045 || info.pos != sqTail_))) {
+    if (rc || (trace_ && (sqTail_ < 2 || endWindow || id + 3 >= sqDepth_ || info.pos != sqTail_))) {
         BM_LOG_INFO("david_send first=" << sqTail_ << " count=" << buffered_ << " pos=" << info.pos
-                    << " last=" << id << " wrCqe=" << unsigned(slot.header.wrCqe) << " rc=" << rc);
+                    << " last=" << id << " wrCqe=" << unsigned(slot.header.wrCqe)
+                    << " headUpd=" << unsigned(slot.header.headUpdate) << " rc=" << rc);
     }
     if (rc) { return BM_DL_FUNCTION_FAILED; }
     davidSends += buffered_;
-    sqTail_ = (id + 1) % HYBM_SQCQ_DEPTH;
+    const uint32_t basePos = info.pos < sqDepth_ ? info.pos : sqTail_;
+    sqTail_ = (basePos + buffered_) % sqDepth_;
     buffered_ = 0;
     return BM_OK;
 }
@@ -428,6 +538,9 @@ int32_t HybmStream::ReceiveCqe(uint32_t &lastTask)
         info.task_id = UINT16_MAX;
         info.report_cqe_num = RT_MILAN_MAX_QUERY_CQE_NUM;
         auto ret = DlHalApi::HalCqReportRecv(deviceId_, &info);
+        if (ret == DRV_ERR_WAIT_TIMEOUT) {
+            break;
+        }
         if (ret != 0) {
             BM_LOG_ERROR("HalCqReportRecv failed: " << ret);
             return BM_DL_FUNCTION_FAILED;
@@ -445,7 +558,7 @@ int32_t HybmStream::ReceiveCqe(uint32_t &lastTask)
                             << " error=" << reportInfo[idx].errorCode);
             }
             if (requireCqe_ && (reportInfo[idx].streamId != streamId_ ||
-                                lastTask != (sqTail_ + HYBM_SQCQ_DEPTH - 1) % HYBM_SQCQ_DEPTH)) {
+                                lastTask != (sqTail_ + sqDepth_ - 1U) % sqDepth_)) {
                 BM_LOG_ERROR("unexpected window CQE task=" << lastTask);
                 retFlag = BM_ERROR;
             }
@@ -478,7 +591,7 @@ int HybmStream::Synchronize(uint32_t task) noexcept
         uint32_t head = UINT16_MAX;
         ret = GetSqHead(head);
         BM_ASSERT_LOG_AND_RETURN(ret == 0, "GetSqHead failed! ret:" << ret, ret);
-        BM_ASSERT_LOG_AND_RETURN(head < HYBM_SQCQ_DEPTH, "GetSqHead invalid! head:" << head, BM_ERROR);
+        BM_ASSERT_LOG_AND_RETURN(head < sqDepth_, "GetSqHead invalid! head:" << head, BM_ERROR);
 
         const int status = GetCqeStatus();
         if ((retry == 0 || retry == MAX_RETRY - 1) && std::getenv("GLM53_TRACE")) {
@@ -486,19 +599,19 @@ int HybmStream::Synchronize(uint32_t task) noexcept
                         << " tail=" << sqTail_ << " cqe=" << status << " retry=" << retry);
         }
         if (status < 0) { return BM_ERROR; }
-        if (!status) { // Probe with wrCqe must observe the matching report, even if SQ is empty.
+        if (!status && !(requireCqe_ && head == sqTail_)) { // Probe with wrCqe must observe the matching report, even if SQ is empty.
             while (!requireCqe_ && sqHead_ != head) {
-                sqHead_ = (sqHead_ + 1U) % HYBM_SQCQ_DEPTH;
+                sqHead_ = (sqHead_ + 1U) % sqDepth_;
             }
         } else {
             uint32_t lastTask = UINT16_MAX;
             ret = ReceiveCqe(lastTask);
-            if (lastTask != UINT16_MAX && lastTask >= HYBM_SQCQ_DEPTH) {
+            if (lastTask != UINT16_MAX && lastTask >= sqDepth_) {
                 BM_LOG_ERROR("invalid CQ task=" << lastTask << " head=" << sqHead_ << " tail=" << sqTail_);
                 return BM_ERROR;
             }
             if (lastTask != UINT16_MAX) {
-                sqHead_ = (lastTask + 1U) % HYBM_SQCQ_DEPTH;
+                sqHead_ = (lastTask + 1U) % sqDepth_;
             }
             BM_ASSERT_LOG_AND_RETURN(ret == 0, "ReceiveCqe failed! ret:" << ret, ret);
         }

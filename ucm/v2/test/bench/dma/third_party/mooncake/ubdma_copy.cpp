@@ -40,18 +40,27 @@
 
 namespace mooncake {
 static const bool trace = std::getenv("GLM53_TRACE") != nullptr;
-thread_local size_t conversions = 0;
-thread_local size_t doorbells = 0;
-thread_local size_t totalWqes = 0;
-thread_local double convertMs = 0, sendMs = 0, capacityMs = 0;
+static const bool ubCqeWait = std::getenv("GLM53_UB_CQE") != nullptr;
+std::atomic<size_t> conversions{0};
+std::atomic<size_t> doorbells{0};
+std::atomic<size_t> totalWqes{0};
+std::atomic<size_t> cqeReports{0};
+std::atomic<uint64_t> convertNs{0}, sendNs{0}, capacityNs{0};
+std::atomic<bool> multiThreadTiming{false};
 static const bool profileQueues = std::getenv("GLM53_QUEUE") != nullptr;
 struct QueueTimer {
-    double& total;
+    std::atomic<uint64_t>& total;
+    bool active = profileQueues && !multiThreadTiming.load(std::memory_order_relaxed);
     using Clock = std::chrono::steady_clock;
-    Clock::time_point start = profileQueues ? Clock::now() : Clock::time_point{};
+    Clock::time_point start = active ? Clock::now() : Clock::time_point{};
     ~QueueTimer() {
-        if (profileQueues) {
-            total += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        if (active) {
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                Clock::now() - start)
+                                .count();
+            if (ns > 0) {
+                total.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+            }
         }
     }
 };
@@ -450,6 +459,7 @@ struct UbDmaSlot {
     uint32_t sq_tail = 0U;
     uint64_t submitted_seq = 0U;
     uint64_t completed_seq = 0U;
+    uint64_t cqe_completed_seq = 0U;
     uint64_t last_cq_drain_seq = 0U;
     bool had_cqe_error = false;
 
@@ -670,6 +680,7 @@ struct UbDmaSlot {
         sq_tail = 0U;
         submitted_seq = 0U;
         completed_seq = 0U;
+        cqe_completed_seq = 0U;
         last_cq_drain_seq = 0U;
         had_cqe_error = false;
         jetty_id = 0U;
@@ -745,10 +756,10 @@ struct UbDmaSlot {
             bin.batch.count = batch_cnt;
 
             HalAsyncDmaWqeOutputPara bout{};
-            ++conversions;
+            conversions.fetch_add(1U, std::memory_order_relaxed);
             int32_t cret;
             {
-                QueueTimer timer{convertMs};
+                QueueTimer timer{convertNs};
                 cret = ops->wqe_convert(dev, &bin, &bout);
             }
             if (trace) {
@@ -820,7 +831,7 @@ struct UbDmaSlot {
                       << " wqes=" << round_wqes << " next=" << jetty_write_idx
                       << " sq_depth=" << sq_depth << " depth=" << jetty_depth << '\n';
         }
-        totalWqes += round_wqes;
+        totalWqes.fetch_add(round_wqes, std::memory_order_relaxed);
         jetty_submitted_wqes += round_wqes;
         inflight_doorbells.emplace_back(submitted_seq, round_wqes);
         return true;
@@ -948,7 +959,7 @@ struct UbDmaSlot {
             return true;
         }
 
-        QueueTimer timer{capacityMs};
+        QueueTimer timer{capacityNs};
         const auto deadline =
             std::chrono::steady_clock::now() +
             std::chrono::milliseconds(std::max(timeout_ms, 1000));
@@ -1021,19 +1032,16 @@ struct UbDmaSlot {
         return !had_cqe_error;
     }
 
-   private:
     bool DrainCqErrors(const HalUbDmaOps* ops, uint32_t dev, bool force_poll) {
-        HalSqCqQueryInfo cqe_q{};
-        cqe_q.type = kDrvNormalType;
-        cqe_q.sqId = sq_id;
-        cqe_q.prop = kDrvSqcqPropSqCqeStatus;
-        const int32_t cqe_ret = ops->sqcq_query(dev, &cqe_q);
-        if (cqe_ret == kDrvErrorNone) {
-            if (cqe_q.value[0] == 0U && !force_poll) {
+        if (!force_poll) {
+            HalSqCqQueryInfo cqe_q{};
+            cqe_q.type = kDrvNormalType;
+            cqe_q.sqId = sq_id;
+            cqe_q.prop = kDrvSqcqPropSqCqeStatus;
+            const int32_t cqe_ret = ops->sqcq_query(dev, &cqe_q);
+            if (cqe_ret != kDrvErrorNone || cqe_q.value[0] == 0U) {
                 return true;
             }
-        } else if (!force_poll) {
-            return true;
         }
 
         HalLogicCqReport reports[kCqeReportBatch]{};
@@ -1064,6 +1072,15 @@ struct UbDmaSlot {
                     is_ubdma_cqe ? (reports[i].errorCode & kUbDmaCqeStatusMask)
                                  : reports[i].errorCode;
                 const uint8_t err_type = reports[i].errorType & kCqeErrorMask;
+                if (trace) {
+                    std::cerr << "ub_cqe sq=" << sq_id << " stream=" << stream_id
+                              << " task=" << reports[i].taskId
+                              << " sqeType=" << static_cast<uint32_t>(reports[i].sqeType)
+                              << " err=0x" << std::hex << err_status
+                              << " errType=0x" << static_cast<uint32_t>(err_type)
+                              << std::dec << " cqe_done=" << (cqe_completed_seq + 1U)
+                              << " submitted=" << submitted_seq << '\n';
+                }
                 if (err_status != 0U || err_type != 0U) {
                     LOG(ERROR)
                         << "[UbDma] CQE error dev=" << dev
@@ -1077,6 +1094,8 @@ struct UbDmaSlot {
                     had_cqe_error = true;
                     return false;
                 }
+                ++cqe_completed_seq;
+                cqeReports.fetch_add(1U, std::memory_order_relaxed);
             }
             if (recv.report_cqe_num < kCqeReportBatch) {
                 break;
@@ -1084,6 +1103,8 @@ struct UbDmaSlot {
         }
         return true;
     }
+
+   private:
 
     bool FillRingWrapped(const HalUbDmaOps* ops, uint32_t dev,
                          const uint8_t* wqe_data, uint32_t wqe_cnt) {
@@ -1145,10 +1166,10 @@ struct UbDmaSlot {
         info.timeout = timeout_ms;
         info.sqe_addr = reinterpret_cast<uint8_t*>(&sqe);
         info.sqe_num = 1U;
-        ++doorbells;
+        doorbells.fetch_add(1U, std::memory_order_relaxed);
         int32_t ret;
         {
-            QueueTimer timer{sendMs};
+            QueueTimer timer{sendNs};
             ret = ops->sq_task_send(dev, &info);
         }
         if (ret != kDrvErrorNone) {
@@ -1294,14 +1315,29 @@ void ExecuteTwoPhaseShards(size_t shard_count,
         // starve at an in-worker barrier.
         std::array<ShardRound1State, kShardCount> phase1{};
         std::atomic<bool> phase1_abort{false};
+        const auto t0 = std::chrono::steady_clock::now();
         RunShards(shard_count, task_runner, results, [&](size_t s) {
             if (!run_phase1(s, phase1[s])) {
                 phase1_abort.store(true, std::memory_order_release);
             }
         });
+        const auto t1 = std::chrono::steady_clock::now();
+        if (profileQueues) {
+            convertNs.fetch_add(
+                static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
+                std::memory_order_relaxed);
+        }
         if (!phase1_abort.load(std::memory_order_acquire)) {
             RunShards(shard_count, task_runner, results,
                       [&](size_t s) { run_phase2(s, phase1[s]); });
+            const auto t2 = std::chrono::steady_clock::now();
+            if (profileQueues) {
+                sendNs.fetch_add(
+                    static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count()),
+                    std::memory_order_relaxed);
+            }
         }
         return;
     }
@@ -1316,7 +1352,9 @@ void ExecuteTwoPhaseShards(size_t shard_count,
     deferred_inline.fill(false);
     std::atomic<size_t> phase1_done{0U};
     std::atomic<bool> phase1_abort{false};
+    std::atomic<int64_t> phase1_end_ns{0};
     const auto submit_tid = std::this_thread::get_id();
+    const auto t0_ns = SteadyNowNs();
 
     auto wait_phase1_barrier = [&]() {
         size_t spins = 0U;
@@ -1346,7 +1384,9 @@ void ExecuteTwoPhaseShards(size_t shard_count,
         if (!p1_ok) {
             phase1_abort.store(true, std::memory_order_release);
         }
-        phase1_done.fetch_add(1U, std::memory_order_acq_rel);
+        if (phase1_done.fetch_add(1U, std::memory_order_acq_rel) + 1U == shard_count) {
+            phase1_end_ns.store(SteadyNowNs(), std::memory_order_release);
+        }
         if (s != 0U && std::this_thread::get_id() == submit_tid) {
             inline_phase1[s] = r1;
             deferred_inline[s] = true;
@@ -1365,6 +1405,13 @@ void ExecuteTwoPhaseShards(size_t shard_count,
             }
         }
     });
+    if (profileQueues) {
+        const auto t2_ns = SteadyNowNs();
+        const auto t1_ns = phase1_end_ns.load(std::memory_order_acquire);
+        const auto mid_ns = (t1_ns >= t0_ns && t1_ns <= t2_ns) ? t1_ns : t2_ns;
+        convertNs.fetch_add(static_cast<uint64_t>(mid_ns - t0_ns), std::memory_order_relaxed);
+        sendNs.fetch_add(static_cast<uint64_t>(t2_ns - mid_ns), std::memory_order_relaxed);
+    }
 }
 
 }  // namespace
@@ -1539,6 +1586,8 @@ UbDmaSubmitResult UbDmaCopyEngine::Submit(
     std::array<bool, kShardCount> kicked_any{};
     kicked_any.fill(false);
 
+    const bool prevMt = multiThreadTiming.exchange(
+        static_cast<bool>(task_runner) && shard_count > 1U, std::memory_order_relaxed);
     ExecuteTwoPhaseShards(
         shard_count, task_runner, worker_concurrency, results,
         [&](size_t s, ShardRound1State& r1) -> bool {
@@ -1553,6 +1602,7 @@ UbDmaSubmitResult UbDmaCopyEngine::Submit(
                 results[s] = UbDmaSubmitResult::kFailed;
             }
         });
+    multiThreadTiming.store(prevMt, std::memory_order_relaxed);
 
     bool any_failed = false;
     bool any_fallback = false;
@@ -1589,6 +1639,10 @@ UbDmaPollResult UbDmaCopyEngine::Poll(
     if (!impl_ || !impl_->initialized) {
         return UbDmaPollResult::kFailed;
     }
+    auto slot_done = [](const UbDmaSlot& s, uint64_t target) {
+        return ubCqeWait ? (s.cqe_completed_seq >= target && s.completed_seq >= target)
+                         : (s.completed_seq >= target);
+    };
     // Fast RAM check: if every target slot already reached its target_seq,
     // return immediately without any driver ioctls.
     bool all_already_done = true;
@@ -1600,7 +1654,7 @@ UbDmaPollResult UbDmaCopyEngine::Poll(
         if (slot.had_cqe_error) {
             return UbDmaPollResult::kFailed;
         }
-        if (slot.completed_seq < t.target_seq) {
+        if (!slot_done(slot, t.target_seq)) {
             all_already_done = false;
         }
     }
@@ -1625,17 +1679,24 @@ UbDmaPollResult UbDmaCopyEngine::Poll(
     bool all_done = true;
     for (const auto& t : targets) {
         UbDmaSlot& slot = impl_->slots[t.slot_idx];
-        if (slot.completed_seq >= t.target_seq) {
+        if (slot_done(slot, t.target_seq)) {
             continue;
         }
         if (!slot.RefreshProgress(hal, dev)) {
             return UbDmaPollResult::kFailed;
         }
-        if (slot.completed_seq < t.target_seq) {
+        if (ubCqeWait && slot.cqe_completed_seq < t.target_seq) {
+            if (!slot.DrainCqErrors(hal, dev, /*force_poll=*/true)) {
+                return UbDmaPollResult::kFailed;
+            }
+        }
+        if (!slot_done(slot, t.target_seq)) {
             all_done = false;
         } else if (trace) {
             std::cerr << "ub_complete shard=" << t.slot_idx << " sq=" << slot.sq_id
-                      << " completed=" << slot.completed_seq << " target=" << t.target_seq << '\n';
+                      << " completed=" << slot.completed_seq
+                      << " cqe_completed=" << slot.cqe_completed_seq
+                      << " target=" << t.target_seq << '\n';
         }
     }
     return all_done ? UbDmaPollResult::kCompleted : UbDmaPollResult::kPending;
